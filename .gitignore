@@ -7,3 +7,4 @@ __pycache__/
 *.pyc
 apply-all-hardening.sh
 upgrade-mikhmon-php8.sh
+apply-owasp-hardening.sh
