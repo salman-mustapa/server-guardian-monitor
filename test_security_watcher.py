@@ -212,13 +212,29 @@ class TestSecurityWatcher(unittest.TestCase):
             )
         )
 
-        # 6. Obfuscated PowerShell RCE probe in web access log
+        # 6. Obfuscated PowerShell RCE probe + /actuator/heapdump probe in web access log
         web_probe = [
-            '84.200.89.62 - - [19/Dec/2026:08:25:00 +0800] "GET /api?cmd=powershell+-NoP+%27Down%27%2B%27load%27%2B%27File%27 HTTP/1.1" 400 120'
+            '84.200.89.62 - - [19/Dec/2026:08:25:00 +0800] "GET /api?cmd=powershell+-NoP+%27Down%27%2B%27load%27%2B%27File%27 HTTP/1.1" 400 120',
+            '203.0.113.88 - - [19/Dec/2026:08:26:00 +0800] "GET /actuator/heapdump HTTP/1.1" 404 120',
         ]
         wres = sw.analyze_web_log_lines(web_probe)
         self.assertIn("84.200.89.62", wres)
+        self.assertIn("203.0.113.88", wres)
         self.assertIn("RCE / React2Shell / Node2Shell / Stager", wres["84.200.89.62"]["categories"])
+
+        # 7. Process memory dump / /proc/*/environ scraping -> auto_kill
+        f_mem = sw.classify_process(
+            {"pid": "507", "ppid": "1", "user": "sysadmin", "comm": "strings", "args": "strings /proc/1234/environ", "exe": "/usr/bin/strings"},
+            by_pid,
+        )
+        self.assertIsNotNone(f_mem)
+        self.assertTrue(f_mem["auto_kill"])
+        f_gcore = sw.classify_process(
+            {"pid": "508", "ppid": "1", "user": "sysadmin", "comm": "gcore", "args": "gcore -o /tmp/dump 1234", "exe": "/usr/bin/gcore"},
+            by_pid,
+        )
+        self.assertIsNotNone(f_gcore)
+        self.assertTrue(f_gcore["auto_kill"])
 
     def test_privesc_and_rogue_docker_and_new_port(self) -> None:
         lines = [

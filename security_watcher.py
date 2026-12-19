@@ -83,6 +83,10 @@ DROPPER_PATTERNS = [
     re.compile(r"\b(?:powershell|pwsh)\b[^\n]{0,300}(?:WebClient|DownloadFile|DownloadString|DownloadData|AmsiUtils|amsiInitFailed|Invoke-Expression|\bIEX\b|-EncodedCommand|-enc\b)", re.IGNORECASE),
     re.compile(r"(?:System\.Net\.WebClient|AmsiUtils|amsiInitFailed)", re.IGNORECASE),
     re.compile(r"(?:DownloadFile|DownloadString|DownloadData)\s*[\(\"'@]?", re.IGNORECASE),
+    # Process memory dump & /proc secret scraping (post-RCE credential harvesting)
+    re.compile(r"\b(?:gcore|gdb\b[^\n]{0,80}(?:-p|--pid)|procdump)\b", re.IGNORECASE),
+    re.compile(r"/proc/(?:\d+|\*)/mem\b", re.IGNORECASE),
+    re.compile(r"\b(?:cat|strings|grep|tr|dd)\b[^\n]{0,120}/proc/(?:\d+|\*)/environ\b", re.IGNORECASE),
 ]
 
 DNS_EXFIL_PATTERNS = [
@@ -267,7 +271,7 @@ WEB_ATTACK_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "RCE / React2Shell / Node2Shell / Stager",
         re.compile(
-            r"(?:\$\{jndi:|__proto__|constructor\.prototype|child_process|shell_exec|base64_decode|/bin/(?:ba)?sh|cmd\.exe|powershell|pwsh|AmsiUtils|WebClient|DownloadFile|DownloadString|DownloadData|Add-Type|certutil|wget(?:\+|%20|\s)+http|curl(?:\+|%20|\s)+http|nslookup(?:\+|%20|\s)+|next-action.*constructor)",
+            r"(?:\$\{jndi:|__proto__|constructor\.prototype|child_process|shell_exec|base64_decode|/bin/(?:ba)?sh|cmd\.exe|powershell|pwsh|AmsiUtils|WebClient|DownloadFile|DownloadString|DownloadData|Add-Type|certutil|wget(?:\+|%20|\s)+http|curl(?:\+|%20|\s)+http|nslookup(?:\+|%20|\s)+|/actuator/heapdump|/debug/pprof/heap|next-action.*constructor)",
             re.IGNORECASE,
         ),
     ),
