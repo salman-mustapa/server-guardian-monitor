@@ -1,0 +1,8 @@
+# Never commit secrets, runtime state, logs, quarantined files, or server-specific local scripts!
+.env
+*.json
+*.log
+quarantine/
+__pycache__/
+*.pyc
+apply-all-hardening.sh
