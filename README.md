@@ -1,47 +1,158 @@
 # Guardian SOC & Server Monitor
 
-Lightweight, zero-dependency (Python 3 stdlib + SQLite) **Active EDR, DFIR Storyline Console, Anti-Ransomware, Anti-Lateral Movement, and Server Guardian** built for Linux & Docker servers (~17 MiB RAM, **0 extra Docker containers**).
+A lightweight, zero-dependency (**Python 3 stdlib + SQLite**) **Active EDR, DFIR Storyline Console, Anti-Ransomware, Anti-Lateral Movement, and Server Guardian** for Linux & Docker servers.
 
-## Key Capabilities
+Designed to run on resource-constrained hosts (**~18 MiB RAM**, **0 extra Docker containers**) while providing enterprise-style visibility, automated containment, multi-layer payload de-obfuscation, and self-defense anti-tamper protection.
 
-### 1. Real-Time Kernel Defense & Anti-Ransomware (`soc_daemon.py`)
-- **Kernel `inotify` (< 50 ms latency, 0% idle CPU):** Instantly catches and quarantines (`chmod 000`) dropped webshells, double-extension payloads (`.php.xlsx`), disguised executables/polyglots, and Node2Shell/PHP RCE droppers in `/tmp`, `/dev/shm`, `/var/tmp`, and `/var/www`.
-- **Anti-Ransomware Canary Honeypot + Mass-Encrypt Burst Brake:** Watches hidden decoy files (`.00_aaa_guardian_canary.*`) and rapid ransomware extension bursts (`.locked`, `.enc`, `.crypt`, etc.) to trigger immediate `SIGSTOP → DFIR → SIGKILL` and single-container pause.
-- **Anti-Lateral Movement & Container Escape Guard:** Detects internal network/port scanning (SSH, DBs, Redis, RouterOS API, Docker API) and container escape attempts (`nsenter`, `unshare`, raw `docker.sock` abuse).
-- **Optional Kernel `auditd` Integration (`setup-auditd-soc.sh`):** Captures sub-second (`< 0.1 s`) hit-and-run AI commands that terminate before periodic polling.
+---
 
-### 2. Live DFIR (`SIGSTOP → Capture → SIGKILL`) & Storyline Engine (`soc_engine.py`)
-- Freezes malicious processes in RAM (`SIGSTOP`) before termination so volatile evidence is preserved:
-  - Full **Process Lineage Tree** (ancestry + children)
-  - Binary path, **SHA-256 hash**, and automatic rescue of `(deleted)` / `memfd:` in-RAM binaries
-  - Open file descriptors (`fd`), suspicious memory maps (`maps`), working directory (`cwd`), and active sockets
-  - Correlated `±2 min` logs from Nginx, Docker, and kernel `auditd`
-  - **MITRE ATT&CK** technique tagging (`T1059`, `T1486`, `T1021`, `T1505.003`, `T1071`, `T1562.001`, etc.)
-- **Host Anti-Lockout Guarantee:** Containment operates strictly on the single offending non-protected Docker container (`docker pause`). Host networking, Tailscale, SSH, DNS, and core database/management containers are **never** locked down automatically.
+## System Architecture
 
-### 3. Anti-Tamper Self-Defense (`security_watcher.py` + `soc_daemon.py` + `harden-self-defense.sh`)
-- **Active Anti-Tamper Auto-Kill:** Immediately kills processes attempting `pkill guardian-soc`, `systemctl stop guardian-soc`, `crontab -r`, or `rm -rf server-guardian-monitor`.
-- **Mutual Watchdog Auto-Resurrection:** Cron automatically resurrects `guardian-soc.service` if stopped; the real-time daemon automatically restores the security crontab from `.crontab.baseline` if wiped.
-- **Self-FIM:** Continuously verifies SHA-256 integrity of Guardian SOC's own defense scripts and systemd unit.
-- **Optional Kernel Immutable Lock:** `sudo bash harden-self-defense.sh lock` applies `chattr +i` to all core defense scripts (reversible via `unlock`).
+```mermaid
+flowchart TB
+    subgraph L1["1. Detection Sensors (Host & Docker)"]
+        IN["Kernel inotify (< 50 ms)\n/tmp, /dev/shm, /var/www"]
+        CAN["Anti-Ransomware Canary\nHidden Decoy + Burst Brake"]
+        LAT["Lateral Movement & Escape\nInternal Port Scan / nsenter"]
+        AUD["Kernel auditd (< 0.1 s)\nHit-and-Run execve Recorder"]
+        CRON["1-Min Security & Health Cron\nProcess, C2, Web, Docker, FIM, SSH"]
+    end
 
-### 4. Local Public Threat Intelligence (~31,000+ Active IOCs)
-Auto-synced daily with zero API keys required (stored locally in SQLite WAL, `< 5 MB`):
-- **IPs:** CINS Army Active Attackers, Proofpoint Emerging Threats Compromised IPs, Abuse.ch Feodo Tracker Botnet C2
-- **CIDR Ranges:** Spamhaus DROP (1,700+ hijacked/botnet ranges covering millions of IPs)
-- **Malicious Domains:** Abuse.ch URLhaus Online Malware Domains, Phishing Army Blocklist
-- Plus cached GeoIP / ISP / ASN & Reverse DNS attribution.
+    subgraph L2["2. DFIR & Intelligence Engine (soc_engine.py)"]
+        DEOBF["Multi-Layer De-Obfuscator\nBase64/Gzip/Hex/Octal/Unicode/ROT13"]
+        DFIR["Freeze-Before-Kill Pipeline\nSIGSTOP -> /proc RAM Capture -> SIGKILL"]
+        TI["Local Threat Intel (31k+ IOCs)\nSpamhaus, CINS, ET, Feodo, URLhaus, PhishingArmy"]
+        SAFE["Host Anti-Lockout Guard\nSingle-Container Pause Only (Host Never Locked)"]
+    end
 
-### 5. Guardian SOC Light-Mode Web Console (`soc_web.py` + `soc_ui.html`)
-- Pure Python 3 `ThreadingHTTPServer`, **PBKDF2-HMAC-SHA256** login auth, `HttpOnly`/`SameSite=Strict` signed cookies, CSRF protection, and login rate limiting.
-- **Interactive Pannable & Draggable Storyline Correlation Graph** (expand/collapse nodes, click any node for data-by-data forensic inspection, open full-screen in a new tab).
-- **Slide-Over Tabbed Inspector Sidebar** for Incidents, Live Container Logs, and Quarantine Previews.
-- **Per-Page Live Search + Pagination (`5 / 10 / 25 / 50`)** across all tables.
+    subgraph L3["3. Local Evidence Store"]
+        DB[("SQLite WAL\nsoc_incidents.db")]
+        CASE["Forensic Bundles\nincidents/CASE-xxx/"]
+        QUAR["Quarantine Vault\nchmod 000 + manifest.jsonl"]
+    end
 
-### 6. Server Health, Encrypted Telegram Backups & Durable Alert Delivery (`monitor.py` + `backup_to_telegram.py`)
-- Independent OR-logic alerts for CPU, RAM, Swap, Disk, Docker health, and SSH brute-force/foreign login.
-- **Zero Missed Alerts:** Automatic 3x Telegram retry with `429 retry_after` handling, HTML-to-plain fallback, and persistent local retry queue (`pending_alerts`).
-- Nightly AES-256 encrypted, chunked offsite backup to Telegram.
+    subgraph L4["4. Analyst Console & Notifications"]
+        WEB["Guardian SOC Web UI (:8099)\nLight Mode, Draggable Storyline Graph, Safe ZIP"]
+        TG["Telegram SOC Alerts\n3x Retry + Pending Queue + Nightly AES-256 Backup"]
+    end
+
+    IN --> DFIR
+    CAN --> DFIR
+    LAT --> DFIR
+    AUD --> DEOBF
+    CRON --> DEOBF
+    DEOBF --> DFIR
+    DFIR --> TI
+    DFIR --> SAFE
+    DFIR --> DB
+    DFIR --> CASE
+    IN --> QUAR
+    DB --> WEB
+    CASE --> WEB
+    QUAR --> WEB
+    DFIR --> TG
+```
+
+---
+
+## How Incident Response Works (`SIGSTOP → DFIR → SIGKILL`)
+
+Instead of blindly killing a malicious process and losing volatile RAM evidence, Guardian SOC follows a live DFIR sequence:
+
+```mermaid
+sequenceDiagram
+    participant Attacker as Malicious Process / Malware
+    participant Sensor as Kernel inotify / Watcher
+    participant Engine as Guardian DFIR Engine
+    participant Store as SQLite & Evidence Vault
+    participant Analyst as Web SOC & Telegram
+
+    Attacker->>Sensor: Triggers RCE, Dropper, C2, Canary, or Lateral Scan
+    Sensor->>Engine: Alert PID + Context (< 50 ms on inotify)
+    Engine->>Attacker: 1. SIGSTOP (Freeze process in RAM immediately)
+    Engine->>Attacker: 2. Capture /proc/<pid> (Tree, SHA-256, Deleted Binary, FDs, Maps, Sockets)
+    Engine->>Engine: 3. Multi-Layer De-Obfuscate + Threat Intel & GeoIP Lookup
+    Engine->>Attacker: 4. SIGKILL (+ Safe Single-Container Pause if containerized)
+    Note over Engine: Host network, Tailscale, SSH & core DBs are NEVER locked down
+    Engine->>Store: 5. Save Storyline Case (JSON + Markdown + Rescued Binary)
+    Engine->>Analyst: 6. Push Storyline Alert to Telegram + Interactive Graph in Web UI
+```
+
+---
+
+## Anti-Tamper Self-Defense Flow
+
+To stop ransomware or attackers from disabling security before attacking applications, Guardian SOC uses a 4-layer mutual self-defense architecture:
+
+```mermaid
+flowchart LR
+    CRON["security_watcher.py\n(1-min Cron)"] -- "Checks & Auto-Resurrects\nguardian-soc.service" --> SVC["guardian-soc.service\n(Real-Time Daemon + Web)"]
+    SVC -- "Checks & Auto-Restores\n.crontab.baseline (30s)" --> CRON
+    AT["Anti-Tamper Killer\n(T1562.001)"] -- "Auto-Kills pkill / stop /\ncrontab -r / rm -rf" --> CRON
+    FIM["Self-FIM SHA-256\n+ Optional chattr +i"] -- "Protects Core Scripts\n& Service Unit" --> SVC
+```
+
+---
+
+## Key Features
+
+| Module | What It Protects Against | Automated Action |
+| :--- | :--- | :--- |
+| **Real-Time `inotify` (`< 50 ms`)** | Webshells, double extensions (`.php.xlsx`), polyglots, `.exe`/`.ps1`/`.bat` droppers in `/tmp`, `/dev/shm`, `/var/www` | Instant `chmod 000` quarantine + Storyline Case + Telegram alert |
+| **Anti-Ransomware Canary + Burst Brake** | File encryption touching hidden `.00_aaa_guardian_canary.*` decoys or rapid `.locked`/`.enc`/`.crypt` bursts | `SIGSTOP → DFIR → SIGKILL` + single-container pause + auto-restore canary |
+| **Multi-Layer Payload De-Obfuscator** | Stacked AI/attacker evasion across Bash, PHP, Node.js, Python, Java, & PowerShell | Recursively decodes & extracts defanged URLs, IPs, domains, MITRE tags, and Risk Score (`0–100`) |
+| **Anti-Lateral Movement & Escape** | Internal port scanning (SSH, DBs, Redis, RouterOS, Docker API) & `nsenter` / `docker.sock` escape | `SIGSTOP → DFIR → SIGKILL` + reversible single-container pause |
+| **Container Lifecycle Watch** | Rogue containers (`xmrig`, privileged, sensitive mounts) AND container stop/removal tracking | Auto-pauses high-risk containers; sends both **Started** and **Resolved/Removed** notifications |
+| **Anti-Tamper Self-Defense** | Malware killing `guardian-soc`, wiping crontab, or altering defense scripts | Auto-kills tamper commands, resurrects service/crontab, Self-FIM + optional `chattr +i` lock |
+| **Local Public Threat Intel (31k+ IOCs)** | Known botnet C2s, active scanners, malware & phishing domains | Offline `< 2 ms` SQLite lookup + cached GeoIP/ISP + daily auto-sync |
+| **Guardian SOC Web Console (`:8099`)** | Need for fast human investigation without CLI digging | Light-mode UI (`Plus Jakarta Sans`), draggable Storyline Graph, live search, pagination (`5/10/25/50`), sidebar container logs, safe password-ZIP sample export (`pw: infected`) |
+| **Host Monitoring & Encrypted Backup** | CPU/RAM/Swap/Disk spikes, SSH brute-force, container crashes, data loss | Independent OR-logic Telegram alerts (3x retry + offline queue) & nightly AES-256 Telegram backup |
+
+---
+
+## Supported Obfuscation & Attack Decoding Matrix
+
+Guardian SOC automatically peels nested obfuscation layers both during **real-time detection** and inside the **Payload Analyzer** workbench:
+
+- **Shell & String Tricks:** Double URL-encoding, `$IFS` / `${IFS}`, quote-splitting (`c''url`), backslash-splitting (`c\u\r\l`), CMD caret (`p^o^w^e^r^s^h^e^l^l`), PowerShell backtick (`` `D`o`w`n`l`o`a`d ``), string concatenation (`'ht'+'tp'`, PHP `'ev'.'al'`), PowerShell `-f` format operator, and inline variable tracking.
+- **Character & Binary Encodings:** Hex (`\xHH`, `xxd -r -p`, `fromhex`, `hex2bin`), Bash Octal (`$'\143\165\162\154'`), Unicode (`\uXXXX`), JS `String.fromCharCode(...)`, `chr()` / `[char]` chains, ROT13 (`str_rot13`), and string reversal (`rev`, `strrev`).
+- **Compressed & Nested Encodings:** Base64 (UTF-8, URL-safe, PowerShell UTF-16LE `-EncodedCommand`, `FromBase64String`, `Buffer.from`), Reversed Base64 (`rev | base64 -d`), and **Gzip / Deflate / Zlib compressed Base64** (`eval(gzinflate(base64_decode(...)))`).
+- **Modern Threat Patterns:** React2Shell / Next.js RSC / Node2Shell (`T1190`), Encrypted TLS Reverse Shells (`openssl s_client`, `T1059`), In-Memory C# / Reflection Loaders (`Add-Type`, `DownloadData`, `T1620`), AMSI Bypass (`AmsiUtils`, `T1562.001`), DNS Exfiltration (`nslookup ... <c2-ip>`, `T1071.004`), Cloud SSRF (`169.254.169.254`) & Process Memory Dumping (`gcore`, `/proc/*/environ`, `T1003`).
+
+---
+
+## Threat Intelligence Feeds (100% Free & Public)
+
+Synced automatically every 24 hours with zero API keys required (~4.4 MB SQLite):
+
+| Feed Source | Indicator Type | Coverage |
+| :--- | :--- | :--- |
+| **CINS Army (`ci-badguys.txt`)** | IP | ~15,000 active scanner & brute-force attacker IPs |
+| **Spamhaus DROP (`drop.txt`)** | CIDR | ~1,760 hijacked/botnet CIDR blocks (covering millions of IPs) |
+| **Proofpoint Emerging Threats** | IP | ~1,800 active compromised attacker IPs |
+| **Abuse.ch Feodo Tracker** | IP | Active botnet C2 server IPs |
+| **Abuse.ch URLhaus (Mirror)** | Domain | ~2,500 active online malware-distribution domains |
+| **Phishing Army Blocklist** | Domain | ~10,000 active phishing & credential-harvesting domains |
+
+---
+
+## Project Structure
+
+```text
+server-guardian-monitor/
+├── soc_engine.py             # SQLite WAL store, SIGSTOP->DFIR->SIGKILL, multi-layer de-obfuscator, Threat Intel, Safe ZIP
+├── soc_daemon.py             # Real-time kernel inotify (<50ms), Anti-Ransomware Canary, Lateral Guard, Crontab Watchdog, auditd tailer
+├── soc_web.py                # Login-protected HTTP server (:8099), REST APIs, Safe Evidence ZIP export, Container Logs API
+├── soc_ui.html               # Light-mode SOC console (Plus Jakarta Sans, draggable Storyline Graph, pagination, live search)
+├── security_watcher.py       # 1-min active defense scanner (Processes, C2, Web Attacks, Docker Lifecycle, Privesc, Self-FIM, Watchdog)
+├── monitor.py                # Resource (CPU/RAM/Swap/Disk), Docker health, SSH security & resilient Telegram delivery (3x retry)
+├── backup_to_telegram.py     # AES-256 encrypted, chunked offsite backup to Telegram
+├── install.sh                # Interactive 1-command installer
+├── setup-auditd-soc.sh       # Optional ultra-lightweight kernel auditd setup (30 MB log cap)
+├── harden-self-defense.sh    # Optional reversible chattr +i immutable lock for core defense scripts
+├── setup-fail2ban.sh         # Optional Fail2Ban SSH/Nginx hardening helper
+└── test_*.py                 # 33 automated unit & integration tests
+```
 
 ---
 
@@ -54,28 +165,39 @@ cd server-guardian-monitor
 # 1. Interactive setup (Telegram Bot Token, Chat ID, crons, baseline)
 bash install.sh
 
-# 2. Initialize Guardian SOC Web Login (credentials stored in .env chmod 600)
+# 2. Set Guardian SOC Web login password (stored as PBKDF2-SHA256 hash in .env chmod 600)
 python3 soc_web.py --set-password 'YourStrongPasswordHere'
 
-# 3. Start Guardian SOC Web + Real-Time Kernel Daemon (LAN/Tailscale port 8099)
+# 3. Run Guardian SOC Web Console + Real-Time Kernel Daemon (port 8099, LAN/Tailscale only)
 python3 soc_web.py --with-daemon
 
-# 4. (Optional) Enable kernel auditd (<0.1s hit-and-run command capture)
+# 4. (Optional) Enable kernel auditd for sub-second (<0.1s) hit-and-run command capture
 sudo bash setup-auditd-soc.sh
 
-# 5. (Optional) Lock core defense scripts with chattr +i (Anti-Tamper)
+# 5. (Optional) Lock core defense scripts against tampering (reversible with `unlock`)
 sudo bash harden-self-defense.sh lock
 ```
 
-## Verification & Tests
+### Safe Malware Sample Export (DFIR Standard)
+Quarantined files (`chmod 000`) and rescued RAM binaries can be downloaded safely from the Web UI as a **password-protected ZIP (`password: infected`)** containing:
+1. `<filename>.sample.disabled` *(renamed to prevent accidental execution)*
+2. `evidence_manifest.json` *(SHA-256, original path, detection reason, timestamp)*
+3. `README-ANALYST.txt` *(sandbox analysis notice)*
+
+The original file on the server stays strictly `chmod 000` at all times.
+
+---
+
+## Running Tests
 
 ```bash
 python3 -m unittest discover -s . -p 'test_*.py' -v
 ```
 
-## Security & Privacy
-- Never commit `.env`, `soc_incidents.db`, `incidents/`, `quarantine/`, `.soc-initial-login`, or `.crontab.baseline` (all excluded in `.gitignore`).
-- Bind/access the Web SOC console on trusted LAN or Tailscale mesh networks only.
+## Security & Host Anti-Lockout Guarantee
+- **Never Locks Out Your Server:** Automated containment ONLY pauses a single non-protected offending Docker container (`docker pause`, reversible via UI or `docker unpause`). Host networking, Tailscale, SSH, DNS, and core database/management containers are never blocked.
+- **Zero Secret Leakage:** `.env`, `soc_incidents.db`, `incidents/`, `quarantine/`, `.soc-initial-login`, and `.crontab.baseline` are excluded via `.gitignore` and stored with `chmod 600`/`700`.
+- **Network Exposure:** Access the Web SOC console (`:8099`) strictly over trusted LAN or Tailscale mesh — do not expose it directly to the public internet.
 
 ## License
 MIT License — see [LICENSE](LICENSE).
