@@ -2360,24 +2360,52 @@ def check_persistence(cfg: dict[str, Any], state: dict[str, Any], dry_run: bool)
     return [msg]
 
 
+def _run_user_systemctl(args: list[str], timeout: int = 6) -> str:
+    """Run `systemctl --user ...` reliably even from minimal cron environments (explicit XDG/DBUS env)."""
+    import subprocess as _sp
+
+    uid = os.getuid()
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}"
+    env = dict(os.environ)
+    env["XDG_RUNTIME_DIR"] = runtime_dir
+    env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path={runtime_dir}/bus")
+    try:
+        res = _sp.run(["systemctl", "--user", *args], capture_output=True, text=True, timeout=timeout, env=env, check=False)
+        return (res.stdout or "").strip()
+    except Exception:
+        return ""
+
+
+def _is_guardian_soc_http_alive() -> bool:
+    """Direct local healthcheck fallback so temporary D-Bus glitches never trigger a false alarm."""
+    import urllib.request as _ureq
+
+    port = os.environ.get("SOC_WEB_PORT", "8099").strip() or "8099"
+    try:
+        with _ureq.urlopen(f"http://127.0.0.1:{port}/health", timeout=2.5) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
 def check_self_defense_watchdog(cfg: dict[str, Any], state: dict[str, Any], dry_run: bool) -> list[str]:
     """Mutual Anti-Tamper Watchdog: auto-resurrect guardian-soc.service if stopped/killed by malware."""
     unit_file = Path.home() / ".config" / "systemd" / "user" / "guardian-soc.service"
     if not unit_file.is_file():
         return []
-    st_out = monitor._run_cmd(["systemctl", "--user", "is-active", "guardian-soc.service"], timeout=5).strip()
-    if st_out == "active":
+    st_out = _run_user_systemctl(["is-active", "guardian-soc.service"], timeout=5)
+    if st_out == "active" or _is_guardian_soc_http_alive():
         return []
 
     now_ts = time.time()
     last_alert = float(state.get("last_self_defense_alert", 0.0))
     resurrected = False
     if cfg.get("auto_mitigate", True) and not dry_run:
-        monitor._run_cmd(["systemctl", "--user", "start", "guardian-soc.service"], timeout=8)
-        time.sleep(1.0)
+        _run_user_systemctl(["start", "guardian-soc.service"], timeout=8)
+        time.sleep(1.5)
         resurrected = (
-            monitor._run_cmd(["systemctl", "--user", "is-active", "guardian-soc.service"], timeout=5).strip()
-            == "active"
+            _run_user_systemctl(["is-active", "guardian-soc.service"], timeout=5) == "active"
+            or _is_guardian_soc_http_alive()
         )
     if now_ts - last_alert < 300:
         return []
