@@ -592,12 +592,36 @@ class GuardianSocHandler(BaseHTTPRequestHandler):
 
         if path == "/api/intel/lookup":
             q = (qs.get("q") or [""])[0].strip()
-            if not q or len(q) > 128:
+            if not q or len(q) > 200:
                 self._send_json({"error": "Input tidak valid"}, status=400)
                 return
             ioc = self.server.store.lookup_ioc(q)
-            geo = self.server.store.get_geoip(q, allow_network=True) if ("." in q or ":" in q) else {}
-            self._send_json({"ok": True, "query": q, "threat_intel": ioc, "geoip": geo})
+            target_host = q
+            if "://" in target_host:
+                target_host = (urllib.parse.urlparse(target_host).hostname or target_host)
+            resolved_ip = ""
+            geo: dict[str, Any] = {}
+            try:
+                import ipaddress as _ip
+                _ip.ip_address(target_host.strip("[]"))
+                geo = self.server.store.get_geoip(target_host, allow_network=True)
+            except ValueError:
+                if "." in target_host and len(target_host) < 190:
+                    import socket as _sock
+                    old_t = _sock.getdefaulttimeout()
+                    try:
+                        _sock.setdefaulttimeout(1.5)
+                        resolved_ip = _sock.gethostbyname(target_host)
+                        geo = self.server.store.get_geoip(resolved_ip, allow_network=True)
+                        if not ioc.get("matched"):
+                            ip_ioc = self.server.store.lookup_ioc(resolved_ip)
+                            if ip_ioc.get("matched"):
+                                ioc = ip_ioc
+                    except Exception:
+                        pass
+                    finally:
+                        _sock.setdefaulttimeout(old_t)
+            self._send_json({"ok": True, "query": q, "resolved_ip": resolved_ip, "threat_intel": ioc, "geoip": geo})
             return
 
         if path == "/api/audit":

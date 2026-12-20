@@ -515,17 +515,27 @@ table.log-tbl tr:hover td{background:var(--hover)}
       <section id="sec-intel" class="hidden">
         <div class="page-head">
           <div>
-            <h2>Threat intelligence &amp; atribusi IP</h2>
-            <p>Periksa reputasi IP atau SHA-256 terhadap feed lokal Abuse.ch Feodo, Spamhaus DROP, URLhaus, serta GeoIP/ISP.</p>
+            <h2>Threat intelligence &amp; atribusi IP / domain</h2>
+            <p>Periksa reputasi IP, domain, URL, atau SHA-256 terhadap feed publik (Spamhaus DROP, CINS Army, Emerging Threats, URLhaus, Phishing Army, Feodo C2).</p>
           </div>
           <button class="btn btn-primary" type="button" onclick="syncFeeds()">Sinkronkan feed sekarang</button>
         </div>
-        <div class="sheet">
+        <div class="sheet" style="margin-bottom:14px">
           <div class="toolbar">
-            <input id="lookupInput" class="inp mono" style="flex:1;min-width:240px" placeholder="Masukkan IP atau SHA-256 (contoh: 84.200.89.62 atau 20.205.243.168)" onkeydown="if(event.key==='Enter')runLookup()">
+            <input id="lookupInput" class="inp mono" style="flex:1;min-width:240px" placeholder="Masukkan IP, Domain, URL, atau SHA-256 (contoh: 84.200.89.62 atau domain.xyz)" onkeydown="if(event.key==='Enter')runLookup()">
             <button class="btn btn-primary" type="button" onclick="runLookup()">Periksa indikator</button>
           </div>
-          <div id="lookupOut"><div class="empty">Masukkan alamat IP atau hash SHA-256 di atas untuk melihat hasil analisis dalam bentuk tabel.</div></div>
+          <div id="lookupOut"><div class="empty">Masukkan alamat IP, domain, URL, atau hash SHA-256 di atas untuk melihat hasil analisis.</div></div>
+        </div>
+
+        <div class="sheet">
+          <div class="sub-hdr"><span>Sumber feed Threat Intel lokal (sinkron otomatis tiap 24 jam)</span><span id="tiSyncMeta" style="font-weight:500;color:var(--muted)"></span></div>
+          <div class="tbl-wrap">
+            <table class="data">
+              <thead><tr><th>Sumber Feed Publik</th><th>Jenis Indikator</th><th style="text-align:right">Jumlah Entri</th></tr></thead>
+              <tbody id="tiSourcesBody"></tbody>
+            </table>
+          </div>
         </div>
       </section>
 
@@ -849,6 +859,7 @@ async function refreshAll(){
   STATE.quarantined = cont.quarantined || [];
   renderRail(ov);
   renderMetrics(ov);
+  renderTiSources(ov.stats || {});
   renderCurrentSection();
   if(STATE.activeSec === "audit") await loadAudit();
 }
@@ -888,6 +899,28 @@ function renderRail(ov){
   document.getElementById("railPosture").innerHTML = rows.map(([l,st]) =>
     `<div class="p-row"><span>${esc(l)}</span><span class="dot ${st}"></span></div>`
   ).join("");
+}
+
+function renderTiSources(s){
+  const el = document.getElementById("tiSourcesBody");
+  if(!el) return;
+  const rows = s.threat_intel_by_source || [];
+  const meta = document.getElementById("tiSyncMeta");
+  const bt = s.threat_intel_by_type || {};
+  if(meta) meta.textContent = `Total ${(s.threat_intel_iocs||0).toLocaleString("id-ID")} IOC (IP: ${bt.ip||0} · CIDR: ${bt.cidr||0} · Domain: ${bt.domain||0}) · Sync: ${s.threat_intel_updated||"-"}`;
+  const labels = {
+    cinsscore_badguys: "CINS Army Active Attackers (Publik)",
+    spamhaus_drop: "Spamhaus DROP Hijacked CIDR (Publik · jutaan IP)",
+    et_compromised: "Proofpoint Emerging Threats IPs (Publik)",
+    feodo_c2: "Abuse.ch Feodo Tracker Botnet C2 (Publik)",
+    urlhaus_domains: "Abuse.ch URLhaus Malware Domains (Publik)",
+    phishing_army: "Phishing Army Blocklist Domains (Publik)",
+  };
+  el.innerHTML = rows.length ? rows.map(r => `<tr>
+    <td><b>${esc(labels[r.source] || r.source)}</b> <span class="mono" style="color:var(--muted)">(${esc(r.source)})</span></td>
+    <td><span class="tag tag-NEUTRAL mono">${esc(String(r.ioc_type||"").toUpperCase())}</span></td>
+    <td class="mono" style="text-align:right"><b>${Number(r.count||0).toLocaleString("id-ID")}</b></td>
+  </tr>`).join("") : `<tr><td colspan="3" style="color:var(--muted);padding:14px">Belum ada feed tersinkron. Klik Sinkronkan feed sekarang.</td></tr>`;
 }
 
 function renderMetrics(ov){
@@ -1818,6 +1851,7 @@ async function runLookup(){
     out.innerHTML = `
       <table class="kv"><tbody>
         <tr><th>Indikator</th><td class="mono">${esc(d.query)}</td></tr>
+        ${d.resolved_ip ? `<tr><th>IP Hasil Resolusi DNS</th><td class="mono">${esc(d.resolved_ip)}</td></tr>` : ""}
         <tr><th>Status Threat Intel</th><td>${ti.matched ? `<span class="tag tag-CRITICAL">Berbahaya: ${esc(ti.source)} (${esc(ti.malware)})</span>` : `<span class="tag tag-OK">Tidak ditemukan di daftar IOC lokal</span>`}</td></tr>
         <tr><th>Lokasi Geografis</th><td>${esc(g.country || "-")} ${g.city && g.city!=="-" ? "· " + g.city : ""}</td></tr>
         <tr><th>ISP / ASN</th><td>${esc(g.isp || "-")} ${g.asn && g.asn!=="-" ? "(" + g.asn + ")" : ""}</td></tr>

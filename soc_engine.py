@@ -356,6 +356,16 @@ class SocStore:
             ).fetchone()[0]
             iocs = conn.execute("SELECT COUNT(*) FROM threat_intel_iocs").fetchone()[0]
             ioc_last = conn.execute("SELECT MAX(updated_at) FROM threat_intel_iocs").fetchone()[0] or 0
+            ioc_by_type = {
+                r["ioc_type"]: r["c"]
+                for r in conn.execute("SELECT ioc_type, COUNT(*) as c FROM threat_intel_iocs GROUP BY ioc_type").fetchall()
+            }
+            ioc_by_source = [
+                {"source": r["source"], "ioc_type": r["ioc_type"], "count": r["c"]}
+                for r in conn.execute(
+                    "SELECT source, ioc_type, COUNT(*) as c FROM threat_intel_iocs GROUP BY source, ioc_type ORDER BY c DESC"
+                ).fetchall()
+            ]
             by_cat_rows = conn.execute(
                 "SELECT category, COUNT(*) as c FROM incidents WHERE is_simulated = 0 GROUP BY category ORDER BY c DESC LIMIT 8"
             ).fetchall()
@@ -367,6 +377,8 @@ class SocStore:
             "auto_mitigated": mitigated,
             "unresolved": unresolved,
             "threat_intel_iocs": iocs,
+            "threat_intel_by_type": ioc_by_type,
+            "threat_intel_by_source": ioc_by_source,
             "threat_intel_updated": datetime.fromtimestamp(ioc_last).strftime("%Y-%m-%d %H:%M") if ioc_last else "Belum sync",
             "by_category": [{"category": r["category"], "count": r["c"]} for r in by_cat_rows],
         }
@@ -389,6 +401,12 @@ class SocStore:
         if not indicator or indicator in ("-", "0.0.0.0"):
             return {"matched": False}
         clean = indicator.strip().lower()
+        # Normalize full URL input (e.g. https://evil.com/path -> evil.com)
+        if "://" in clean:
+            parsed = urllib.parse.urlparse(clean)
+            if parsed.hostname:
+                clean = parsed.hostname.lower()
+        clean = clean.rstrip(".")
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT indicator, ioc_type, source, malware, confidence, updated_at FROM threat_intel_iocs WHERE indicator = ?",
@@ -396,6 +414,17 @@ class SocStore:
             ).fetchone()
             if row:
                 return {"matched": True, **dict(row)}
+            # Check parent domains for subdomain queries (e.g. a.b.evil.com -> evil.com)
+            if "." in clean and not clean.replace(".", "").isdigit():
+                parts = clean.split(".")
+                for i in range(1, len(parts) - 1):
+                    parent = ".".join(parts[i:])
+                    prow = conn.execute(
+                        "SELECT indicator, ioc_type, source, malware, confidence, updated_at FROM threat_intel_iocs WHERE indicator = ? AND ioc_type = 'domain'",
+                        (parent,),
+                    ).fetchone()
+                    if prow:
+                        return {"matched": True, **dict(prow)}
             # Check CIDR match for IPv4 Spamhaus DROP ranges
             try:
                 ip_obj = ipaddress.ip_address(clean)
@@ -530,7 +559,7 @@ class SocStore:
 
 
 def refresh_threat_intel_feeds(store: SocStore) -> dict[str, Any]:
-    """Download lightweight high-confidence public Threat Intel feeds into local SQLite."""
+    """Download lightweight high-confidence public Threat Intel feeds (IPs, CIDRs, Domains) into local SQLite."""
     ctx = ssl.create_default_context()
     now_ts = time.time()
     summary: dict[str, Any] = {"ok": True, "added": 0, "sources": {}}
@@ -541,31 +570,57 @@ def refresh_threat_intel_feeds(store: SocStore) -> dict[str, Any]:
             "feodo_c2",
             "https://feodotracker.abuse.ch/downloads/ipblocklist_recommended.txt",
             "ip",
-            "Botnet C2 (FeodoTracker)",
+            "Botnet C2 (Abuse.ch Feodo)",
+            5000,
         ),
         (
             "spamhaus_drop",
             "https://www.spamhaus.org/drop/drop.txt",
             "cidr",
             "Hijacked/Botnet Range (Spamhaus DROP)",
+            5000,
         ),
         (
-            "urlhaus_recent",
-            "https://urlhaus.abuse.ch/downloads/text_online/",
-            "host",
-            "Malware Distribution Host (URLhaus)",
+            "et_compromised",
+            "https://rules.emergingthreats.net/blockrules/compromised-ips.txt",
+            "ip",
+            "Compromised / Attacker IP (Emerging Threats)",
+            5000,
+        ),
+        (
+            "cinsscore_badguys",
+            "https://cinsscore.com/list/ci-badguys.txt",
+            "ip",
+            "Active Scanner / Brute-Force IP (CINS Army)",
+            15000,
+        ),
+        (
+            "urlhaus_domains",
+            "https://malware-filter.gitlab.io/malware-filter/urlhaus-filter-domains-online.txt",
+            "domain",
+            "Malware Distribution Domain (URLhaus)",
+            10000,
+        ),
+        (
+            "phishing_army",
+            "https://phishing.army/download/phishing_army_blocklist.txt",
+            "domain",
+            "Phishing / Credential Trap Domain (Phishing Army)",
+            10000,
         ),
     ]
 
-    for name, url, kind, default_malware in feeds:
+    for name, url, kind, default_malware, cap in feeds:
         count = 0
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "mances-pc-guardian-soc/1.0"})
-            with urllib.request.urlopen(req, timeout=12, context=ctx) as resp:
-                text = resp.read(2 * 1024 * 1024).decode("utf-8", errors="replace")
+            with urllib.request.urlopen(req, timeout=14, context=ctx) as resp:
+                text = resp.read(3 * 1024 * 1024).decode("utf-8", errors="replace")
             for raw in text.splitlines():
+                if count >= cap:
+                    break
                 line = raw.strip()
-                if not line or line.startswith(("#", ";")):
+                if not line or line.startswith(("#", ";", "!")):
                     continue
                 if kind == "ip":
                     ip = line.split()[0]
@@ -583,29 +638,24 @@ def refresh_threat_intel_feeds(store: SocStore) -> dict[str, Any]:
                         count += 1
                     except ValueError:
                         continue
-                elif kind == "host":
-                    if count >= 2500:
-                        break
-                    try:
-                        parsed = urllib.parse.urlparse(line)
-                        host = (parsed.hostname or "").lower()
-                        if not host:
-                            continue
-                        try:
-                            ipaddress.ip_address(host)
-                            itype = "ip"
-                        except ValueError:
-                            itype = "domain"
-                        rows.append((host, itype, name, default_malware, "medium", now_ts))
-                        count += 1
-                    except Exception:
+                elif kind == "domain":
+                    dom = line.split()[0].lower().rstrip(".")
+                    if "://" in dom:
+                        dom = (urllib.parse.urlparse(dom).hostname or "").lower()
+                    if not dom or "." not in dom or len(dom) > 190:
                         continue
+                    try:
+                        ipaddress.ip_address(dom)
+                        itype = "ip"
+                    except ValueError:
+                        itype = "domain"
+                    rows.append((dom, itype, name, default_malware, "high", now_ts))
+                    count += 1
             summary["sources"][name] = {"status": "ok", "count": count}
         except Exception as exc:
             summary["sources"][name] = {"status": f"error:{type(exc).__name__}", "count": 0}
 
     if rows:
-        # Deduplicate keeping first (highest confidence)
         seen: dict[str, tuple[str, str, str, str, str, float]] = {}
         for r in rows:
             if r[0] not in seen:

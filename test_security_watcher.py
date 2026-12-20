@@ -3,10 +3,14 @@
 
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+
+# Never write unit-test fixtures into the live production Guardian SOC database!
+os.environ["SOC_DISABLE_STORE"] = "1"
 
 import security_watcher as sw
 
