@@ -1427,6 +1427,18 @@ def deobfuscate_payload(raw_text: str) -> tuple[str, list[dict[str, str]], bool,
         break
 
     # 2. Shell $IFS, caret (^), backtick (`), quote-split (''), backslash-in-word (c\u\r\l)
+    # Brace expansion without spaces: {curl,-fsSL,http://...} -> curl -fsSL http://...
+    def _repl_brace(m: re.Match[str]) -> str:
+        inner = m.group(1)
+        if any(k in inner.lower() for k in ("curl", "wget", "bash", "sh", "python", "http", "nc", "cat", "chmod")):
+            return inner.replace(",", " ")
+        return m.group(0)
+
+    nxt = re.sub(r"\{([^{}\s]+,[^{}\s]+)\}", _repl_brace, text)
+    if nxt != text:
+        text = nxt
+        layers.append("Bash brace expansion ({a,b})")
+
     nxt = re.sub(r"\$\{?IFS\}?", " ", text)
     if nxt != text:
         text = nxt
@@ -1664,11 +1676,11 @@ def analyze_payload_forensics(
         ),
         (
             "T1562.001",
-            "AMSI / Defense Evasion & Anti-Tamper",
-            "Mencoba mematikan proteksi antivirus/AMSI, menghentikan service keamanan Guardian SOC, atau menghapus crontab proteksi.",
-            "AmsiUtils / amsiInitFailed / Anti-Tamper",
+            "Defense Evasion / Anti-Tamper & Firewall Disable",
+            "Mencoba mematikan proteksi Linux (Guardian SOC, Fail2Ban, auditd, UFW/iptables), menghapus crontab, atau bypass AMSI.",
+            "pkill guardian / ufw disable / iptables -F / crontab -r / AmsiUtils",
             30,
-            re.compile(r"AmsiUtils|amsiInitFailed|Set-MpPreference|pkill[^\n]{0,60}(?:guardian|soc_web|fail2ban)|systemctl[^\n]{0,60}stop[^\n]{0,60}guardian|crontab\s+-r", re.IGNORECASE),
+            re.compile(r"AmsiUtils|amsiInitFailed|Set-MpPreference|pkill[^\n]{0,60}(?:guardian|soc_web|fail2ban)|systemctl[^\n]{0,60}stop[^\n]{0,60}(?:guardian|auditd|fail2ban)|crontab\s+-r|\bufw\s+disable\b|\biptables\s+-F\b", re.IGNORECASE),
         ),
         (
             "T1190",
@@ -1680,27 +1692,43 @@ def analyze_payload_forensics(
         ),
         (
             "T1105",
-            "Unduh Payload Tahap Lanjutan (Downloader)",
-            "Menghubungi server penyerang untuk mengunduh file/skrip/shellcode tahap kedua ke memori atau direktori sementara.",
-            ", ".join(u["filename"] for u in urls if u["filename"] != "-") or "DownloadFile / curl / wget / urllib",
+            "Unduh Payload Tahap Lanjutan (Linux & Cross-Platform)",
+            "Menghubungi server penyerang untuk mengunduh skrip/ELF/shellcode tahap kedua (curl, wget, process substitution, urllib, WebClient).",
+            ", ".join(u["filename"] for u in urls if u["filename"] != "-") or "curl / wget / bash <(curl) / urllib / DownloadFile",
             25,
             re.compile(r"DownloadFile|DownloadString|DownloadData|WebClient|Invoke-WebRequest|\b(?:curl|wget)\b[^\n]{0,160}https?://|file_get_contents\s*\(\s*['\"]https?://|urllib[^\n]{0,80}urlopen", re.IGNORECASE),
         ),
         (
             "T1620",
-            "In-Memory / Fileless Execution & Reflection",
-            "Mengompilasi kode (C# Add-Type), mengeksekusi pipe-to-shell, atau memuat shellcode langsung di RAM tanpa file di disk.",
-            "Add-Type / Reflection / DownloadData / curl|bash / eval(gzinflate/b64) / memfd",
+            "Fileless / In-Memory Execution (Linux memfd & Pipe-to-Shell)",
+            "Menjalankan payload langsung di RAM tanpa file di disk (Linux memfd_create, /proc/self/fd, bash <(curl), curl|bash, eval(gzinflate), C# Add-Type).",
+            "memfd_create / bash <(curl) / curl|bash / eval(gzinflate) / Add-Type",
             30,
-            re.compile(r"Add-Type|GetMethods\(\)|DownloadData|Invoke-Expression|\bIEX\b|\|\s*(?:sudo\s+)?(?:ba|da|z)?sh\b|eval\s*\(\s*(?:@?\s*)?(?:base64_decode|gzinflate|gzuncompress|str_rot13)|memfd:|GzipStream|DeflateStream", re.IGNORECASE),
+            re.compile(r"memfd_create|/proc/self/fd/\d+|(?:ba|z)?sh\s+<\s*\(\s*(?:curl|wget)|source\s+<\s*\(\s*(?:curl|wget)|eval\s+\"\$\((?:curl|wget)|Add-Type|GetMethods\(\)|DownloadData|Invoke-Expression|\bIEX\b|\|\s*(?:sudo\s+)?(?:ba|da|z)?sh\b|eval\s*\(\s*(?:@?\s*)?(?:base64_decode|gzinflate|gzuncompress|str_rot13)|memfd:|GzipStream|DeflateStream", re.IGNORECASE),
         ),
         (
             "T1059",
-            "Eksekusi Binary / Reverse Shell (Termasuk TLS)",
-            "Menjalankan executable/implant baru atau membuka sesi reverse shell (TCP mentah, Python/Perl/PHP socket, atau OpenSSL TLS).",
-            "Process::Start / /dev/tcp / openssl s_client / nc -e / pty.spawn",
+            "Eksekusi Shell / Reverse Shell / Wildcard Evasion",
+            "Membuka sesi reverse shell Linux (/dev/tcp, OpenSSL TLS, socat, nc -e, Python pty), memakai wildcard path (/???/b?sh), atau menjalankan binary.",
+            "/dev/tcp / openssl s_client / /???/ wildcard / nc -e / Process::Start",
             30,
-            re.compile(r"Process\]::Start|/dev/(?:tcp|udp)/|\b(?:ba)?sh\s+-i|nc(?:at)?\b[^\n]{0,60}-e|openssl\s+s_client[^\n]{0,80}-connect|socat\b[^\n]{0,60}(?:exec:|OPENSSL:)|pty\.spawn|chmod\s+\+x", re.IGNORECASE),
+            re.compile(r"Process\]::Start|/dev/(?:tcp|udp)/|\b(?:ba)?sh\s+-i|nc(?:at)?\b[^\n]{0,60}-e|openssl\s+s_client[^\n]{0,80}-connect|socat\b[^\n]{0,60}(?:exec:|OPENSSL:)|pty\.spawn|chmod\s+\+x|/\?{2,4}/\S*\?", re.IGNORECASE),
+        ),
+        (
+            "T1572",
+            "Linux Reverse Tunnel / SOCKS Pivoting (C2 Proxy)",
+            "Membuka terowongan balik (chisel, frpc, ssh -R/-D, ngrok) untuk menembus firewall/NAT dan mempivot ke jaringan internal.",
+            "chisel / frpc / ssh -R / ssh -D / ngrok",
+            30,
+            re.compile(r"\b(?:chisel\s+client|frpc\b|ngrok\s+(?:tcp|http))|\bssh\b[^\n]{0,80}\s-(?:[a-zA-Z]*[RD])\s+\d+", re.IGNORECASE),
+        ),
+        (
+            "T1070",
+            "Anti-Forensics / Penghapusan Log & Jejak Linux",
+            "Mencoba menghapus riwayat perintah shell atau mengosongkan log sistem (/var/log/auth.log, history -c, unset HISTFILE).",
+            "history -c / unset HISTFILE / truncate /var/log",
+            25,
+            re.compile(r"\bhistory\s+-c\b|\bunset\s+HISTFILE\b|>\s*/var/log/(?:auth|syslog|wtmp|btmp)|truncate\s+-s\s*0\s+/var/log/", re.IGNORECASE),
         ),
         (
             "T1071.004",
@@ -1712,19 +1740,19 @@ def analyze_payload_forensics(
         ),
         (
             "T1003",
-            "Memory Dump / Cloud SSRF & Pencurian Rahasia",
-            "Mencoba menyedot memori proses, kredensial .env/SSH, metadata cloud (169.254.169.254), atau Docker socket.",
-            "gcore / /proc/*/environ / heapdump / 169.254.169.254 / docker.sock",
+            "Memory Dump / Cloud SSRF & Pencurian Rahasia Linux",
+            "Menyedot memori proses (/proc/*/mem, gcore), kredensial .env/SSH, /etc/shadow, metadata cloud (169.254.169.254), atau Docker socket.",
+            "gcore / /proc/*/environ / /etc/shadow / 169.254.169.254 / docker.sock",
             30,
-            re.compile(r"\bgcore\b|/proc/(?:\d+|\*)/(?:mem|environ)|/actuator/heapdump|/debug/pprof/heap|169\.254\.169\.254|/var/run/docker\.sock|id_ed25519|id_rsa", re.IGNORECASE),
+            re.compile(r"\bgcore\b|/proc/(?:\d+|\*)/(?:mem|environ)|/etc/shadow|/actuator/heapdump|/debug/pprof/heap|169\.254\.169\.254|/var/run/docker\.sock|id_ed25519|id_rsa", re.IGNORECASE),
         ),
         (
             "T1486",
             "Ransomware / Enkripsi Massal / Penghancuran Backup",
-            "Terindikasi perintah enkripsi massal file atau penghapusan shadow copy/backup sistem.",
-            "openssl enc / gpg -c / vssadmin delete / shred",
+            "Terindikasi perintah enkripsi massal file (openssl enc, gpg -c) atau penghapusan backup/shadow copy sistem.",
+            "openssl enc / gpg -c / shred -u / vssadmin",
             40,
-            re.compile(r"openssl\s+enc\s+-aes|vssadmin\s+delete\s+shadows|wbadmin\s+delete|\bshred\s+-u\b", re.IGNORECASE),
+            re.compile(r"openssl\s+enc\s+-aes|gpg\s+[^\n]{0,40}-c\b|vssadmin\s+delete\s+shadows|wbadmin\s+delete|\bshred\s+-u\b", re.IGNORECASE),
         ),
         (
             "T1496",
@@ -1736,11 +1764,11 @@ def analyze_payload_forensics(
         ),
         (
             "T1543",
-            "Penanaman Persistence / Keep-Alive",
-            "Menanam akses permanen (crontab, authorized_keys, LD_PRELOAD, systemd) atau menahan implant hidup di memori (Start-Sleep).",
-            "crontab / authorized_keys / ld.so.preload / Start-Sleep",
-            20,
-            re.compile(r"authorized_keys|/etc/ld\.so\.preload|crontab\b(?!\s+-l)|Start-Sleep\s+(?:-Seconds\s+)?\d{3,}", re.IGNORECASE),
+            "Persistence Linux (LD_PRELOAD, SUID, Cron, SSH Key, Rootkit)",
+            "Menanam akses permanen Linux (authorized_keys, crontab, /etc/ld.so.preload, SUID binary chmod u+s/4755, insmod) atau keep-alive.",
+            "authorized_keys / ld.so.preload / chmod u+s / insmod / crontab",
+            25,
+            re.compile(r"authorized_keys|/etc/ld\.so\.preload|\bchmod\s+(?:u\+s|4755)\b|\binsmod\b|crontab\b(?!\s+-l)|Start-Sleep\s+(?:-Seconds\s+)?\d{3,}", re.IGNORECASE),
         ),
     ]
 

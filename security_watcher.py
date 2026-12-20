@@ -113,11 +113,17 @@ ANTI_TAMPER_PATTERNS = [
     re.compile(r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\b[^\n]{0,120}server-guardian-monitor", re.IGNORECASE),
     re.compile(r"\bcrontab\s+-r\b", re.IGNORECASE),
     re.compile(r"\bchattr\s+-i\b[^\n]{0,120}server-guardian-monitor", re.IGNORECASE),
+    re.compile(r"\b(?:ufw\s+disable|iptables\s+-F)\b", re.IGNORECASE),
+    re.compile(r"(?:>\s*|truncate\s+-s\s*0\s+)/var/log/(?:auth\.log|syslog|audit/audit\.log)", re.IGNORECASE),
 ]
 
 DROPPER_PATTERNS = [
-    # Linux curl/wget pipe-to-shell or download-and-exec stagers
+    # Linux curl/wget pipe-to-shell, process substitution, memfd fileless, or download-and-exec stagers
     re.compile(r"\b(?:curl|wget)\b[^\n]{0,220}\|\s*(?:sudo\s+)?(?:ba|da|z)?sh\b", re.IGNORECASE),
+    re.compile(r"\b(?:(?:ba|z)?sh|source)\s+<\s*\(\s*(?:curl|wget)\b[^\n]{0,200}https?://", re.IGNORECASE),
+    re.compile(r"\beval\s+\"\$\(\s*(?:curl|wget)\b[^\n]{0,200}https?://", re.IGNORECASE),
+    re.compile(r"(?:memfd_create|/proc/self/fd/\d+)[^\n]{0,120}(?:exec|python|perl|sh)|/\?{2,4}/[a-z\?\*]{2,8}\s+/\?{2,4}/", re.IGNORECASE),
+    re.compile(r"\b(?:chisel\s+client|frpc\s+-c)\b", re.IGNORECASE),
     re.compile(r"\b(?:curl|wget)\b[^\n]{0,220}(?:-o|-O)\s*/(?:tmp|dev/shm|var/tmp)/\S+[^\n]{0,120}(?:chmod\s+\+x|&&|\|\||;)", re.IGNORECASE),
     re.compile(r"\bbase64\s+(?:-d|--decode)\b[^\n]{0,120}\|\s*(?:ba|da|z)?sh\b", re.IGNORECASE),
     re.compile(r"\b(?:xxd\s+-r(?:\s+-p)?|rev)\b[^\n]{0,120}\|\s*(?:base64\s+(?:-d|--decode)\s*\|\s*)?(?:ba|da|z)?sh\b", re.IGNORECASE),

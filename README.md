@@ -110,14 +110,23 @@ flowchart LR
 
 ---
 
-## Supported Obfuscation & Attack Decoding Matrix
+## Supported Obfuscation & Threat Detection Matrix (Linux-First)
 
-Guardian SOC automatically peels nested obfuscation layers both during **real-time detection** and inside the **Payload Analyzer** workbench:
+Guardian SOC is built **natively for Linux & Docker servers**, and also dissects web-layer and cross-platform payloads caught in web/API logs or the Payload Analyzer:
 
-- **Shell & String Tricks:** Double URL-encoding, `$IFS` / `${IFS}`, quote-splitting (`c''url`), backslash-splitting (`c\u\r\l`), CMD caret (`p^o^w^e^r^s^h^e^l^l`), PowerShell backtick (`` `D`o`w`n`l`o`a`d ``), string concatenation (`'ht'+'tp'`, PHP `'ev'.'al'`), PowerShell `-f` format operator, and inline variable tracking.
-- **Character & Binary Encodings:** Hex (`\xHH`, `xxd -r -p`, `fromhex`, `hex2bin`), Bash Octal (`$'\143\165\162\154'`), Unicode (`\uXXXX`), JS `String.fromCharCode(...)`, `chr()` / `[char]` chains, ROT13 (`str_rot13`), and string reversal (`rev`, `strrev`).
-- **Compressed & Nested Encodings:** Base64 (UTF-8, URL-safe, PowerShell UTF-16LE `-EncodedCommand`, `FromBase64String`, `Buffer.from`), Reversed Base64 (`rev | base64 -d`), and **Gzip / Deflate / Zlib compressed Base64** (`eval(gzinflate(base64_decode(...)))`).
-- **Modern Threat Patterns:** React2Shell / Next.js RSC / Node2Shell (`T1190`), Encrypted TLS Reverse Shells (`openssl s_client`, `T1059`), In-Memory C# / Reflection Loaders (`Add-Type`, `DownloadData`, `T1620`), AMSI Bypass (`AmsiUtils`, `T1562.001`), DNS Exfiltration (`nslookup ... <c2-ip>`, `T1071.004`), Cloud SSRF (`169.254.169.254`) & Process Memory Dumping (`gcore`, `/proc/*/environ`, `T1003`).
+### 1. Linux & Docker Native Coverage (Primary)
+- **Bash & Shell Evasion:** `$IFS` / `${IFS}`, brace expansion without spaces (`{curl,-fsSL,http://...}`), quote-splitting (`c''url`, `w""get`), backslash char-splitting (`c\u\r\l`), wildcard path evasion (`/???/c?t /???/p?ss??`), Bash Octal (`$'\143\165\162\154'`), Hex (`\xHH`, `xxd -r -p`), Reversed Base64 (`rev | base64 -d | bash`), and double URL-encoding.
+- **Linux Fileless & In-Memory Execution:** `memfd_create` / `/proc/self/fd/*`, process substitution (`bash <(curl ...)`, `source <(wget ...)`), `eval "$(curl ...)"`, `curl | bash`, and binaries executed out of `/tmp`, `/dev/shm`, `/var/tmp`, or `(deleted)` RAM binaries.
+- **Linux Reverse Shells & Tunneling:** `/dev/tcp`, `nc -e`, `mkfifo`, `socat`, Python/Perl/PHP sockets, **Encrypted OpenSSL TLS Reverse Shells (`openssl s_client`)**, and reverse C2 proxies (`chisel`, `frpc`, `ssh -R/-D`).
+- **Linux Privilege Escalation, Persistence & Anti-Forensics:** `LD_PRELOAD` (`/etc/ld.so.preload`), SUID backdoors (`chmod u+s` / `4755`), kernel modules (`insmod`), `authorized_keys`, `crontab`, `systemd`, log wiping (`> /var/log/auth.log`, `history -c`, `unset HISTFILE`), firewall disabling (`ufw disable`, `iptables -F`), and process memory dumping (`gcore`, `/proc/*/mem`, `/proc/*/environ`).
+- **Container & Cloud Defense:** Docker container escape (`nsenter`, `unshare`, raw `docker.sock`), internal lateral port scanning, and cloud metadata SSRF (`169.254.169.254`).
+
+### 2. Web & Application-Layer Coverage (PHP, Node.js/Next.js, Python, Java)
+- **Modern Web RCE:** React2Shell / Next.js RSC (`next-action`), Node2Shell (`child_process`, `__proto__`, `constructor.prototype`, `vm.runInThisContext`), Log4Shell (`${jndi:}`), SQLi, Path Traversal, and `/actuator/heapdump` / `/debug/pprof/heap`.
+- **Webshell & Script Encodings:** PHP `eval(gzinflate(base64_decode(...)))`, `str_rot13`, `hex2bin`, PHP dot-concatenation (`'ev'.'al'`), JS `\uXXXX` Unicode escapes & `String.fromCharCode(...)`, `Buffer.from(..., 'base64')`, and Python `zlib.decompress` / `bytes.fromhex` / `chr()`.
+
+### 3. Cross-Platform / Windows Payload Analysis (Bonus)
+- Also decodes Windows/PowerShell payloads often seen in web RCE probes or mixed-environment investigations: PowerShell `-EncodedCommand` (UTF-16LE), `FromBase64String`, `-f` format operator, backtick (`` ` ``) & CMD caret (`^`), `AmsiUtils` bypass, `Add-Type` C# in-memory loaders, and DNS exfiltration (`nslookup ... <c2-ip>`).
 
 ---
 
