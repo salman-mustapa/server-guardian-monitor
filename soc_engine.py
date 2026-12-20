@@ -12,6 +12,7 @@ Pure Python 3 stdlib (zero external dependencies, minimal RAM footprint).
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import html
 import ipaddress
@@ -26,10 +27,12 @@ import socket
 import sqlite3
 import ssl
 import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -1167,12 +1170,17 @@ def record_incident(
             timeline.append({"stage": "DETECTION", "detail": reason})
         timeline.append({"stage": "MITIGATION", "detail": mitigation_status})
 
+    payload_analysis = analyze_payload_forensics(
+        cmdline, store=store, allow_geo_network=(allow_geo_network and not is_simulated)
+    ) if cmdline and cmdline != "-" else {}
+
     storyline = {
         "reason": reason,
         "timeline": timeline,
         "process_tree": vol.get("process_tree", {}),
         "volatile_ram": {k: v for k, v in vol.items() if k != "process_tree"},
         "correlated_logs": correlated_logs or {},
+        "payload_analysis": payload_analysis,
     }
 
     rec: dict[str, Any] = {
@@ -1235,7 +1243,395 @@ def format_storyline_telegram_footer(rec: dict[str, Any]) -> str:
     vol = (rec.get("storyline") or {}).get("volatile_ram") or {}
     if vol.get("ram_binary_saved"):
         parts.append(f"🧠 <b>RAM Binary Diselamatkan:</b> <code>SHA256 {html.escape(str(vol.get('exe_sha256', ''))[:16])}…</code>")
+    pa = (rec.get("storyline") or {}).get("payload_analysis") or {}
+    if pa.get("urls"):
+        first_u = pa["urls"][0].get("defanged") or pa["urls"][0].get("url", "")
+        parts.append(f"🔗 <b>URL Payload:</b> <code>{html.escape(first_u[:90])}</code>")
+    if pa.get("intent_steps"):
+        top_t = ", ".join(s.get("mitre_id", "") for s in pa["intent_steps"][:4] if s.get("mitre_id"))
+        if top_t:
+            parts.append(f"🎯 <b>Teknik Terdeteksi:</b> <code>{html.escape(top_t)}</code>")
     parts.append(f"🔎 <b>Storyline Web:</b> <code>{html.escape(lan_url)}/#case/{html.escape(cid)}</code>")
     if ts_url:
         parts.append(f"🔐 <b>Via Tailscale:</b> <code>{html.escape(ts_url)}/#case/{html.escape(cid)}</code>")
     return "\n".join(parts)
+
+
+# ==============================================================================
+# Automated Payload De-Obfuscation, IOC Extractor & Safe Evidence ZIP Packager
+# ==============================================================================
+
+
+def defang_ioc(value: str) -> str:
+    """Safely defang URLs/IPs/domains so analysts never accidentally click live malware links."""
+    out = re.sub(r"^https://", "hxxps://", value, flags=re.IGNORECASE)
+    out = re.sub(r"^http://", "hxxp://", out, flags=re.IGNORECASE)
+    return out.replace(".", "[.]")
+
+
+def _try_decode_b64_snippet(b64_str: str) -> str:
+    clean = re.sub(r"\s+", "", b64_str)
+    if len(clean) < 12 or len(clean) > 8192:
+        return ""
+    pad = "=" * ((4 - len(clean) % 4) % 4)
+    try:
+        raw = base64.b64decode(clean + pad, validate=False)
+    except Exception:
+        return ""
+    if not raw:
+        return ""
+    # PowerShell -EncodedCommand uses UTF-16LE (many null bytes at odd indices)
+    if b"\x00" in raw[:32] and len(raw) % 2 == 0:
+        try:
+            txt = raw.decode("utf-16le", errors="strict")
+            if sum(32 <= ord(c) < 127 or c in "\r\n\t" for c in txt) >= len(txt) * 0.75:
+                return txt.strip()[:800]
+        except Exception:
+            pass
+    try:
+        txt = raw.decode("utf-8", errors="ignore").strip()
+        if txt and sum(32 <= ord(c) < 127 or c in "\r\n\t" for c in txt) >= len(txt) * 0.75:
+            return txt[:800]
+    except Exception:
+        pass
+    return ""
+
+
+def deobfuscate_payload(raw_text: str) -> tuple[str, list[dict[str, str]], bool]:
+    """
+    Reverse common AI/attacker payload obfuscation:
+    - URL encoding (%27, %20), ${IFS}/$IFS
+    - Quote-splitting (c''url, w""get) & PowerShell backtick evasion (`D`o`w`n`l`o`a`d)
+    - String concatenation ('ht' + 'tp://...', 'Amsi'+'Utils', "a"+"b")
+    - Inline Base64 / PowerShell -EncodedCommand decoding
+    """
+    if not raw_text:
+        return "", [], False
+
+    text = raw_text.strip()
+    if "%" in text:
+        try:
+            text = urllib.parse.unquote(text)
+        except Exception:
+            pass
+
+    text = re.sub(r"\$\{?IFS\}?", " ", text)
+    # Remove PowerShell backtick obfuscation inside words (not newline escapes like `n `r `t)
+    text = re.sub(r"`([A-Za-z])(?<!`[nrt0abfv])", r"\1", text)
+    # Collapse empty quote pairs (c''url -> curl)
+    text = text.replace("''", "").replace('""', "")
+
+    # Collapse string concatenation across quotes iteratively ('ht' + 'tp://' -> 'http://')
+    for _ in range(10):
+        nxt = re.sub(r"'\s*\+\s*'", "", text)
+        nxt = re.sub(r'"\s*\+\s*"', "", nxt)
+        if nxt == text:
+            break
+        text = nxt
+
+    # Decode inline Base64 blocks (-EncodedCommand / -enc / base64_decode / echo ... | base64 -d)
+    decoded_b64: list[dict[str, str]] = []
+    b64_patterns = [
+        ("PowerShell -EncodedCommand", re.compile(r"(?:^|\s)-(?:enc|encodedcommand|e)\s+([A-Za-z0-9+/=]{16,})", re.IGNORECASE)),
+        ("PHP/JS base64_decode", re.compile(r"base64_decode\s*\(\s*['\"]([A-Za-z0-9+/=]{16,})['\"]", re.IGNORECASE)),
+        ("Shell base64 -d", re.compile(r"echo\s+['\"]?([A-Za-z0-9+/=]{16,})['\"]?\s*\|\s*base64\s+(?:-d|--decode)", re.IGNORECASE)),
+    ]
+    seen_b64: set[str] = set()
+    for label, pat in b64_patterns:
+        for m in pat.finditer(text):
+            b64_val = m.group(1)
+            if b64_val in seen_b64:
+                continue
+            seen_b64.add(b64_val)
+            dec = _try_decode_b64_snippet(b64_val)
+            if dec:
+                decoded_b64.append({"method": label, "decoded": redact_secrets(dec)})
+
+    was_obfuscated = (text != raw_text.strip()) or bool(decoded_b64)
+    return text, decoded_b64, was_obfuscated
+
+
+def analyze_payload_forensics(
+    raw_text: str,
+    store: SocStore | None = None,
+    allow_geo_network: bool = True,
+) -> dict[str, Any]:
+    """
+    Full SOC Analyst Payload Breakdown:
+    - De-obfuscates string-split/concat/base64 payloads
+    - Extracts URLs (raw + defanged + filenames), IPs (+ Threat Intel & GeoIP), Domains (+ Threat Intel), Dropped Paths
+    - Translates attacker techniques into clear step-by-step Indonesian intent with MITRE ATT&CK tags
+    """
+    if not raw_text or raw_text.strip() in ("", "-"):
+        return {}
+
+    deobf, decoded_b64, was_obfuscated = deobfuscate_payload(raw_text)
+    combined = deobf + ("\n" + "\n".join(x["decoded"] for x in decoded_b64) if decoded_b64 else "")
+
+    # 1. Extract URLs & downloaded filenames
+    urls: list[dict[str, str]] = []
+    seen_urls: set[str] = set()
+    for m in re.finditer(r"https?://[^\s'\"\)\];,<>`]+", combined, re.IGNORECASE):
+        u = m.group(0).rstrip(".,;)'\"")
+        if u in seen_urls:
+            continue
+        seen_urls.add(u)
+        parsed = urllib.parse.urlparse(u)
+        fname = Path(parsed.path).name if parsed.path and parsed.path != "/" else "-"
+        urls.append(
+            {
+                "url": u,
+                "defanged": defang_ioc(u),
+                "host": parsed.hostname or "-",
+                "filename": fname,
+            }
+        )
+
+    # 2. Extract IPv4 addresses
+    ips: list[dict[str, Any]] = []
+    seen_ips: set[str] = set()
+    for m in re.finditer(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b", combined):
+        ip_s = m.group(1)
+        if ip_s in seen_ips or ip_s in ("0.0.0.0", "127.0.0.1", "255.255.255.255"):
+            continue
+        try:
+            ipaddress.ip_address(ip_s)
+        except ValueError:
+            continue
+        seen_ips.add(ip_s)
+        ti = store.lookup_ioc(ip_s) if store else {"matched": False}
+        geo = store.get_geoip(ip_s, allow_network=allow_geo_network) if store else {}
+        ips.append(
+            {
+                "ip": ip_s,
+                "defanged": defang_ioc(ip_s),
+                "country": geo.get("country", "-"),
+                "country_code": geo.get("country_code", ""),
+                "isp": geo.get("isp", "-"),
+                "threat_intel": ti,
+            }
+        )
+
+    # 3. Extract Domains (from URLs + DNS exfil / nslookup / dig / quoted suffix like '.elosrce.zmim.cc')
+    domains: list[dict[str, Any]] = []
+    seen_doms: set[str] = set()
+    dom_candidates: list[str] = [u["host"] for u in urls if u["host"] != "-"]
+    # Dynamic DNS exfil patterns like `.elosrce.zmim.cc` or `nslookup foo.bar.cc 84.200.89.62`
+    for m in re.finditer(r"['\"]([a-zA-Z0-9._-]*\.[a-zA-Z0-9-]+\.[a-zA-Z]{2,12})['\"]", combined):
+        d = m.group(1).lstrip(".").lower()
+        if not d.startswith(("system.", "microsoft.", "windows.")):
+            dom_candidates.append(d)
+    for m in re.finditer(r"\b(?:nslookup|dig|host)\s+(?:@\S+\s+)?([a-zA-Z0-9._-]+\.[a-zA-Z]{2,12})\b", combined, re.IGNORECASE):
+        dom_candidates.append(m.group(1).lstrip(".").lower())
+
+    for cand in dom_candidates:
+        d = cand.strip().lower().lstrip(".")
+        if not d or "." not in d or d in seen_doms:
+            continue
+        # Skip raw IPv4 or common code file extensions mistaken for domains
+        try:
+            ipaddress.ip_address(d)
+            continue
+        except ValueError:
+            pass
+        if d.endswith((".exe", ".dll", ".cs", ".bin", ".ps1", ".sh", ".py", ".php", ".js", ".txt", ".json", ".xml", ".zip", ".log", ".so")):
+            continue
+        if any(d.startswith(p) for p in ("system.", "microsoft.", "net.", "management.", "automation.", "diagnostics.")):
+            continue
+        seen_doms.add(d)
+        ti = store.lookup_ioc(d) if store else {"matched": False}
+        domains.append({"domain": d, "defanged": defang_ioc(d), "threat_intel": ti})
+
+    # 4. Extract Dropped / Targeted File Paths (Windows & Linux)
+    dropped_paths: list[str] = []
+    seen_paths: set[str] = set()
+    for m in re.finditer(r"([A-Za-z]:\\[^\s'\"\)\];,<>]+)", combined):
+        p = m.group(1).rstrip(".,;)'\"")
+        if p not in seen_paths:
+            seen_paths.add(p)
+            dropped_paths.append(p)
+    for m in re.finditer(r"(/(?:tmp|dev/shm|var/tmp|var/www|etc|proc)/[^\s'\"\)\];,<>]+)", combined):
+        p = m.group(1).rstrip(".,;)'\"")
+        if p not in seen_paths:
+            seen_paths.add(p)
+            dropped_paths.append(p)
+
+    # 5. Step-by-Step Plain-Indonesian Attacker Intent & Technique Breakdown
+    intent_steps: list[dict[str, str]] = []
+    rules: list[tuple[str, str, str, str, re.Pattern[str] | None]] = [
+        (
+            "T1027",
+            "Obfuskasi & Penyembunyian Kode",
+            "Penyerang memecah string perintah ('ht'+'tp', 'Down'+'load', 'Amsi'+'Utils', $IFS, atau Base64) untuk mengelabui deteksi signature standar.",
+            "String concatenation / encoding terdeteksi & berhasil didekode otomatis",
+            None,  # checked via was_obfuscated
+        ),
+        (
+            "T1562.001",
+            "AMSI / Defense Evasion (Melumpuhkan Proteksi)",
+            "Mencoba mematikan mekanisme inspeksi antivirus/AMSI atau menghentikan proteksi keamanan agar payload berbahaya bisa berjalan bebas.",
+            "AmsiUtils / amsiInitFailed / Anti-Tamper",
+            re.compile(r"AmsiUtils|amsiInitFailed|Set-MpPreference|pkill[^\n]{0,60}guardian|crontab\s+-r", re.IGNORECASE),
+        ),
+        (
+            "T1105",
+            "Unduh Payload Tahap Lanjutan (Downloader)",
+            "Menghubungi server penyerang untuk mengunduh file/skrip/shellcode tahap kedua ke memori atau folder temp.",
+            ", ".join(u["filename"] for u in urls if u["filename"] != "-") or "DownloadFile / DownloadString / curl / wget",
+            re.compile(r"DownloadFile|DownloadString|DownloadData|WebClient|Invoke-WebRequest|\b(?:curl|wget)\b[^\n]{0,120}https?://|file_get_contents\s*\(\s*['\"]https?://", re.IGNORECASE),
+        ),
+        (
+            "T1620",
+            "In-Memory / Fileless Execution & Reflection",
+            "Mengompilasi kode (C# Add-Type) atau memuat shellcode/skrip langsung di RAM tanpa menyentuh disk (fileless) memakai refleksi method.",
+            "Add-Type / Reflection GetMethods() / DownloadData / memfd / eval / curl|bash",
+            re.compile(r"Add-Type|GetMethods\(\)|DownloadData|Invoke-Expression|\bIEX\b|\|\s*(?:ba|da|z)?sh\b|eval\s*\(\s*(?:base64_decode|gzinflate)|memfd:", re.IGNORECASE),
+        ),
+        (
+            "T1059",
+            "Eksekusi Binary / Reverse Shell",
+            "Menjalankan executable yang baru diunduh atau membuka sesi shell interaktif jarak jauh ke server penyerang.",
+            "Process::Start / Reverse Shell / Command Execution",
+            re.compile(r"Process\]::Start|/dev/(?:tcp|udp)/|\b(?:ba)?sh\s+-i|nc(?:at)?\b[^\n]{0,60}-e|chmod\s+\+x|child_process", re.IGNORECASE),
+        ),
+        (
+            "T1071.004",
+            "DNS Exfiltration / C2 Callback",
+            "Mengirim sinyal status keberhasilan atau pesan error eksekusi keluar melalui query DNS (subdomain dinamis) langsung ke server DNS penyerang.",
+            ", ".join(d["defanged"] for d in domains[:2]) or "nslookup / dig ke IP DNS asing",
+            re.compile(r"\b(?:nslookup|dig)\b[^\n]{0,160}\d{1,3}(?:\.\d{1,3}){3}", re.IGNORECASE),
+        ),
+        (
+            "T1003",
+            "Memory Dump / Pencurian Kredensial",
+            "Mencoba membaca memori proses atau file rahasia (.env / /proc/*/environ / heapdump) untuk mencuri token & password.",
+            "gcore / /proc/*/mem / /proc/*/environ / heapdump",
+            re.compile(r"\bgcore\b|/proc/(?:\d+|\*)/(?:mem|environ)|/actuator/heapdump|/debug/pprof/heap", re.IGNORECASE),
+        ),
+        (
+            "T1497",
+            "Keep-Alive / Hold Process di Memori",
+            "Menahan proses tetap hidup di memori dalam waktu lama (mis. Start-Sleep 3600 detik) agar shellcode/implant di RAM tetap aktif.",
+            "Start-Sleep / background hold",
+            re.compile(r"Start-Sleep\s+(?:-Seconds\s+)?\d{3,}|nohup\b", re.IGNORECASE),
+        ),
+    ]
+
+    for mitre_id, name, desc, evidence, pat in rules:
+        if pat is None:
+            if was_obfuscated:
+                intent_steps.append({"mitre_id": mitre_id, "technique": name, "explanation": desc, "evidence": evidence})
+        elif pat.search(combined):
+            intent_steps.append({"mitre_id": mitre_id, "technique": name, "explanation": desc, "evidence": evidence})
+
+    # Plain-language summary sentence
+    if intent_steps:
+        url_note = f" (target unduhan: {', '.join(u['filename'] for u in urls if u['filename']!='-')})" if any(u["filename"] != "-" for u in urls) else ""
+        c2_note = f" dengan C2/DNS ke {', '.join(i['defanged'] for i in ips[:2])}" if ips else ""
+        summary = f"Teridentifikasi {len(intent_steps)} teknik serangan aktif{url_note}{c2_note}."
+    else:
+        summary = "Tidak ditemukan pola stager/obfuskasi khusus pada teks perintah."
+
+    return {
+        "was_obfuscated": was_obfuscated,
+        "summary": summary,
+        "deobfuscated": redact_secrets(deobf)[:4000],
+        "decoded_base64": decoded_b64[:5],
+        "urls": urls[:15],
+        "ips": ips[:15],
+        "domains": domains[:15],
+        "dropped_paths": dropped_paths[:15],
+        "intent_steps": intent_steps,
+    }
+
+
+def build_safe_evidence_zip(
+    sample_path: Path,
+    original_name: str,
+    metadata: dict[str, Any],
+    password: str = "infected",
+    max_bytes: int = 25 * 1024 * 1024,
+) -> tuple[bytes, str]:
+    """
+    Package a quarantined/rescued malware sample safely into a password-protected ZIP
+    (industry standard password: `infected`) without EVER executing or unlocking the server copy.
+    Returns (zip_bytes, download_filename).
+    """
+    if not sample_path.is_file():
+        raise FileNotFoundError("File bukti tidak ditemukan di disk")
+    st = sample_path.lstat()
+    if st.st_size > max_bytes:
+        raise ValueError(f"Ukuran file melebihi batas aman ekspor ({max_bytes // (1024*1024)} MB)")
+
+    safe_base = re.sub(r"[^A-Za-z0-9._-]", "_", Path(original_name).name)[:80] or "evidence"
+    sample_entry_name = f"{safe_base}.sample.disabled"
+    zip_filename = f"{safe_base}.infected.zip"
+
+    # Safely read locked (chmod 000) file into memory, ALWAYS restoring chmod 000 in finally!
+    prev_mode = st.st_mode & 0o7777
+    sample_bytes = b""
+    try:
+        if prev_mode == 0:
+            os.chmod(sample_path, 0o400)
+        sample_bytes = sample_path.read_bytes()
+    finally:
+        if prev_mode == 0:
+            try:
+                os.chmod(sample_path, 0o000)
+            except OSError:
+                pass
+
+    fsha = hashlib.sha256(sample_bytes).hexdigest()
+    manifest = {
+        "exported_at": now_iso(),
+        "warning": "MALWARE/EVIDENCE SAMPLE — DO NOT EXECUTE ON PRODUCTION HOST. ANALYZE ONLY IN ISOLATED SANDBOX.",
+        "zip_password": password,
+        "sample_file_inside_zip": sample_entry_name,
+        "sha256": fsha,
+        "size_bytes": len(sample_bytes),
+        **metadata,
+    }
+    readme_txt = (
+        "====================================================================\n"
+        "  GUARDIAN SOC — SAFE FORENSIC EVIDENCE PACKAGE\n"
+        "====================================================================\n"
+        f"Exported At : {manifest['exported_at']}\n"
+        f"Sample Name : {sample_entry_name}\n"
+        f"SHA-256     : {fsha}\n"
+        f"Size        : {len(sample_bytes)} bytes\n"
+        f"ZIP Password: {password}\n"
+        "\n"
+        "PERINGATAN KEAMANAN:\n"
+        "- File sampel sudah diubah ekstensinya menjadi `.sample.disabled` agar tidak\n"
+        "  tereksekusi tidak sengaja saat diekstrak.\n"
+        "- Buka/analisis HANYA di VM sandbox terisolasi atau analisis statis\n"
+        "  (strings, sha256sum, VirusTotal, Ghidra, CyberChef).\n"
+    )
+
+    with tempfile.TemporaryDirectory(prefix="guardian-zip-") as tmpd:
+        tdir = Path(tmpd)
+        os.chmod(tdir, 0o700)
+        (tdir / sample_entry_name).write_bytes(sample_bytes)
+        (tdir / "evidence_manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+        (tdir / "README-ANALYST.txt").write_text(readme_txt, encoding="utf-8")
+
+        zip_out = tdir / zip_filename
+        zip_bin = shutil.which("zip")
+        if zip_bin:
+            res = subprocess.run(
+                [zip_bin, "-q", "-P", password, str(zip_out), sample_entry_name, "evidence_manifest.json", "README-ANALYST.txt"],
+                cwd=str(tdir),
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            if res.returncode == 0 and zip_out.is_file():
+                return zip_out.read_bytes(), zip_filename
+
+        # Fallback to stdlib ZIP (still renamed .sample.disabled so safe from accidental execution)
+        with zipfile.ZipFile(zip_out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.write(tdir / sample_entry_name, sample_entry_name)
+            zf.write(tdir / "evidence_manifest.json", "evidence_manifest.json")
+            zf.write(tdir / "README-ANALYST.txt", "README-ANALYST.txt")
+        return zip_out.read_bytes(), f"{safe_base}.evidence.zip"

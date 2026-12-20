@@ -521,6 +521,21 @@ table.log-tbl tr:hover td{background:var(--hover)}
           <div id="lookupOut"><div class="empty">Masukkan alamat IP, domain, URL, atau hash SHA-256 di atas untuk melihat hasil analisis.</div></div>
         </div>
 
+        <div class="sheet" style="margin-bottom:14px">
+          <div class="sub-hdr"><span>Analisa &amp; Dekode Payload Mencurigakan (PowerShell / Bash / PHP / Node.js / Base64)</span></div>
+          <div style="padding:12px 14px;border-bottom:1px solid var(--line);background:var(--subtle)">
+            <textarea id="payloadInput" class="inp mono" style="width:100%;height:96px;padding:9px 10px;resize:vertical;line-height:1.45" placeholder="Tempel payload/perintah terobfuskasi di sini (contoh: powershell 'ht'+'tp://...', curl|bash, base64, nslookup exfil)..."></textarea>
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;gap:8px;flex-wrap:wrap">
+              <span style="font-size:11.5px;color:var(--muted)">Otomatis melakukan de-obfuscation, ekstraksi link/IP/domain (defanged), cek Threat Intel, dan uraian tujuan penyerang.</span>
+              <div style="display:flex;gap:6px">
+                <button class="btn btn-sm" type="button" onclick="document.getElementById('payloadInput').value='';document.getElementById('payloadOut').innerHTML='';">Bersihkan</button>
+                <button class="btn btn-primary btn-sm" type="button" onclick="runPayloadAnalysis()">Analisa payload</button>
+              </div>
+            </div>
+          </div>
+          <div id="payloadOut"></div>
+        </div>
+
         <div class="sheet">
           <div class="sub-hdr"><span>Sumber feed Threat Intel lokal (sinkron otomatis tiap 24 jam)</span><span id="tiSyncMeta" style="font-weight:500;color:var(--muted)"></span></div>
           <div class="tbl-wrap">
@@ -1004,7 +1019,7 @@ function renderQuarantine(){
       <td class="mono">${esc(x.original || "-")}</td>
       <td><div>${esc(x.reason || "-")}</div><div class="mono" style="color:var(--muted)">SHA-256: ${esc((x.sha256||"").slice(0,24))}…</div></td>
       <td style="text-align:right;white-space:nowrap" onclick="event.stopPropagation()">
-        ${x.exists ? `<button class="btn btn-sm" onclick="openQuarantineDrawer('${esc(x.id)}')">Inspeksi</button> <button class="btn btn-sm btn-danger" onclick="deleteQuar('${esc(x.id)}')">Hapus</button>` : `<span style="color:var(--muted)">Sudah dihapus</span>`}
+        ${x.exists ? `<button class="btn btn-sm" onclick="openQuarantineDrawer('${esc(x.id)}')">Inspeksi</button> <a class="btn btn-sm" href="/api/quarantine/${encodeURIComponent(x.id)}/download" onclick="toast('Mengunduh ZIP aman (password: infected)')">ZIP aman</a> <button class="btn btn-sm btn-danger" onclick="deleteQuar('${esc(x.id)}')">Hapus</button>` : `<span style="color:var(--muted)">Sudah dihapus</span>`}
       </td>
     </tr>`).join("");
   }
@@ -1415,7 +1430,7 @@ function renderCaseTab(r, tab, containerKey){
           <table class="kv"><tbody>
             <tr><th>Binary Path</th><td class="mono">${esc(vol.exe || "-")}</td></tr>
             <tr><th>Binary SHA-256</th><td class="mono">${esc(vol.exe_sha256 || "-")} ${vol.exe_sha256 && vol.exe_sha256!=="-" ? `<button class="btn btn-sm" style="margin-left:8px" onclick="copyText('${esc(vol.exe_sha256)}','SHA-256 tersalin')">Salin</button>` : ""}</td></tr>
-            <tr><th>RAM Binary Rescue</th><td class="mono">${vol.ram_binary_saved ? `<span class="tag tag-CRITICAL">Diselamatkan</span> ${esc(vol.ram_binary_saved)}` : "Tidak ada binary terhapus"}</td></tr>
+            <tr><th>RAM Binary Rescue</th><td class="mono">${vol.ram_binary_saved ? `<span class="tag tag-CRITICAL">Diselamatkan</span> ${esc(vol.ram_binary_saved)} <a class="btn btn-sm" style="margin-left:6px" href="/api/incidents/${encodeURIComponent(r.case_id)}/download-ram-binary" onclick="toast('Mengunduh ZIP aman (password: infected)')">Unduh ZIP aman</a>` : "Tidak ada binary terhapus"}</td></tr>
             <tr><th>Direktori Kerja (CWD)</th><td class="mono">${esc(vol.cwd || "-")}</td></tr>
             <tr><th>Socket Aktif (${socks.length})</th><td class="mono" style="white-space:pre-wrap">${esc(socks.join("\n") || "-")}</td></tr>
             <tr><th>Open FDs (${fds.length})</th><td class="mono" style="white-space:pre-wrap">${esc(fds.slice(0,12).join("\n") || "-")}</td></tr>
@@ -1443,6 +1458,8 @@ function renderCaseTab(r, tab, containerKey){
           </table>
         </div>
       </div>
+
+      ${renderPayloadAnalysisAccordion(sl.payload_analysis)}
     `;
   }
 
@@ -1714,7 +1731,7 @@ function renderDrawerBody(){
           <tr><th>Waktu Karantina</th><td class="mono">${esc(q.ts || "-")}</td></tr>
           <tr><th>Alasan</th><td>${esc(q.reason || "-")}</td></tr>
           <tr><th>Status File</th><td>${q.exists ? "Terkarantina (chmod 000)" : "Sudah dihapus"}</td></tr>
-          ${q.exists ? `<tr><th>Tindakan</th><td><button class="btn btn-sm btn-danger" onclick="deleteQuar('${esc(q.id)}')">Hapus permanen</button></td></tr>` : ""}
+          ${q.exists ? `<tr><th>Tindakan</th><td style="display:flex;gap:6px;flex-wrap:wrap"><a class="btn btn-sm btn-primary" href="/api/quarantine/${encodeURIComponent(q.id)}/download" onclick="toast('Mengunduh ZIP aman (password: infected)')">Unduh ZIP aman (pw: infected)</a><button class="btn btn-sm btn-danger" onclick="deleteQuar('${esc(q.id)}')">Hapus permanen</button></td></tr>` : ""}
         </tbody></table>
       `;
     }
@@ -1798,6 +1815,83 @@ async function deleteQuar(qid){
   toast("File karantina dihapus permanen");
   closeDrawer();
   await refreshAll();
+}
+
+function renderPayloadAnalysisTables(pa){
+  if(!pa || (!pa.deobfuscated && !(pa.intent_steps||[]).length)) return "";
+  const steps = pa.intent_steps || [];
+  const urls = pa.urls || [];
+  const ips = pa.ips || [];
+  const doms = pa.domains || [];
+  const paths = pa.dropped_paths || [];
+  const b64s = pa.decoded_base64 || [];
+
+  const iocRows = [
+    ...urls.map(u => `<tr><td><span class="tag tag-CRITICAL">URL Unduhan</span></td><td class="mono">${esc(u.defanged)}</td><td class="mono">${esc(u.filename)}</td><td>Defanged (aman dibaca)</td></tr>`),
+    ...ips.map(i => {
+      const ti = i.threat_intel || {};
+      const rep = ti.matched ? `<span class="tag tag-CRITICAL">${esc(ti.source)}</span>` : `<span class="tag tag-NEUTRAL">Belum di IOC lokal</span>`;
+      return `<tr><td><span class="tag tag-HIGH">IP Server / C2</span></td><td class="mono">${esc(i.defanged)}</td><td>${esc(i.country || "-")} · ${esc(i.isp || "-")}</td><td>${rep}</td></tr>`;
+    }),
+    ...doms.map(d => {
+      const ti = d.threat_intel || {};
+      const rep = ti.matched ? `<span class="tag tag-CRITICAL">${esc(ti.source)}</span>` : `<span class="tag tag-NEUTRAL">C2 / DNS Exfil</span>`;
+      return `<tr><td><span class="tag tag-SIM">Domain</span></td><td class="mono">${esc(d.defanged)}</td><td>DNS / Host</td><td>${rep}</td></tr>`;
+    }),
+    ...paths.map(p => `<tr><td><span class="tag tag-NEUTRAL">File / Path</span></td><td class="mono" colspan="2">${esc(p)}</td><td>Target lokal</td></tr>`),
+  ];
+
+  return `
+    <table class="kv"><tbody>
+      <tr><th>Ringkasan Analisa</th><td><b>${esc(pa.summary || "-")}</b> ${pa.was_obfuscated ? `<span class="tag tag-HIGH" style="margin-left:6px">Terobfuskasi → Didekode</span>` : ""}</td></tr>
+      <tr><th>Perintah Bersih (De-obfuscated)</th><td class="mono" style="white-space:pre-wrap;word-break:break-all">${esc(pa.deobfuscated || "-")}</td></tr>
+      ${b64s.length ? `<tr><th>Base64 Terdekode</th><td class="mono" style="white-space:pre-wrap">${b64s.map(b => `[${esc(b.method)}] ${esc(b.decoded)}`).join("\n")}</td></tr>` : ""}
+    </tbody></table>
+    ${steps.length ? `
+    <div class="sub-hdr" style="border-top:1px solid var(--line)"><span>Uraian Tujuan &amp; Teknik Penyerang (${steps.length} tahapan)</span></div>
+    <div class="tbl-wrap"><table class="data">
+      <thead><tr><th style="width:92px">MITRE</th><th style="width:210px">Teknik</th><th>Penjelasan Niat Penyerang</th><th>Indikator</th></tr></thead>
+      <tbody>${steps.map(s => `<tr>
+        <td><span class="tag tag-CRITICAL mono">${esc(s.mitre_id)}</span></td>
+        <td><b>${esc(s.technique)}</b></td>
+        <td>${esc(s.explanation)}</td>
+        <td class="mono" style="color:var(--muted)">${esc(s.evidence)}</td>
+      </tr>`).join("")}</tbody>
+    </table></div>` : ""}
+    ${iocRows.length ? `
+    <div class="sub-hdr" style="border-top:1px solid var(--line)"><span>Indikator &amp; Link Terekstrak (${iocRows.length} IOC)</span></div>
+    <div class="tbl-wrap"><table class="data">
+      <thead><tr><th style="width:120px">Jenis</th><th>Nilai (Defanged / Aman)</th><th>File / Lokasi</th><th>Reputasi</th></tr></thead>
+      <tbody>${iocRows.join("")}</tbody>
+    </table></div>` : ""}
+  `;
+}
+
+function renderPayloadAnalysisAccordion(pa){
+  if(!pa || (!(pa.intent_steps||[]).length && !(pa.urls||[]).length && !pa.was_obfuscated)) return "";
+  const cnt = (pa.intent_steps||[]).length;
+  return `
+    <div class="sec-acc">
+      <button type="button" class="sec-acc-head" onclick="toggleAcc(this)">
+        <span>5. Analisa Payload &amp; Ekstraksi IOC Otomatis (${cnt} teknik · ${(pa.urls||[]).length} URL)</span>
+        <svg class="ic chev" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
+      </button>
+      <div class="sec-acc-body">${renderPayloadAnalysisTables(pa)}</div>
+    </div>
+  `;
+}
+
+async function runPayloadAnalysis(){
+  const raw = document.getElementById("payloadInput").value.trim();
+  if(!raw){ toast("Tempel payload terlebih dahulu"); return; }
+  const out = document.getElementById("payloadOut");
+  out.innerHTML = `<div class="empty">Mendekode payload &amp; mengekstrak IOC...</div>`;
+  try{
+    const d = await api("/api/intel/analyze-payload", {method:"POST", body:JSON.stringify({payload:raw})});
+    out.innerHTML = renderPayloadAnalysisTables(d.analysis) || `<div class="empty">Tidak ada indikator khusus ditemukan.</div>`;
+  }catch(err){
+    out.innerHTML = `<div class="empty err-msg">${esc(err.message)}</div>`;
+  }
 }
 
 async function runLookup(){

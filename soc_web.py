@@ -524,12 +524,48 @@ class GuardianSocHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if path.startswith("/api/incidents/") and path.endswith("/download-ram-binary"):
+            cid = urllib.parse.unquote(path[len("/api/incidents/") : -len("/download-ram-binary")])
+            inc = self.server.store.get_incident(cid)
+            if not inc:
+                self._send_json({"error": "Case tidak ditemukan"}, status=404)
+                return
+            vol = (inc.get("storyline") or {}).get("volatile_ram") or {}
+            saved = str(vol.get("ram_binary_saved") or "")
+            if not saved:
+                self._send_json({"error": "Case ini tidak memiliki binary RAM tersimpan"}, status=404)
+                return
+            sp = Path(saved).resolve()
+            if not str(sp).startswith(str(soc_engine.INCIDENTS_DIR.resolve())) or not sp.is_file():
+                self._send_json({"error": "File binary RAM tidak tersedia di disk"}, status=404)
+                return
+            try:
+                zbytes, zname = soc_engine.build_safe_evidence_zip(
+                    sp,
+                    f"{cid}-{sp.name}",
+                    {"case_id": cid, "original_exe": vol.get("exe", "-"), "category": inc.get("category", "-")},
+                )
+                self.server.store.log_audit(sess["user"], "DOWNLOAD_RAM_BINARY_ZIP", cid, zname)
+                self._send_bytes(
+                    zbytes,
+                    "application/zip",
+                    extra_headers={"Content-Disposition": f'attachment; filename="{zname}"'},
+                )
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, status=500)
+            return
+
         if path.startswith("/api/incidents/"):
             cid = urllib.parse.unquote(path[len("/api/incidents/") :])
             inc = self.server.store.get_incident(cid)
             if not inc:
                 self._send_json({"error": "Case tidak ditemukan"}, status=404)
                 return
+            sl = inc.setdefault("storyline", {})
+            if not sl.get("payload_analysis") and inc.get("cmdline"):
+                sl["payload_analysis"] = soc_engine.analyze_payload_forensics(
+                    inc["cmdline"], store=self.server.store, allow_geo_network=False
+                )
             self._send_json({"ok": True, "incident": inc})
             return
 
@@ -588,6 +624,37 @@ class GuardianSocHandler(BaseHTTPRequestHandler):
             except OSError as exc:
                 preview = f"(Gagal membaca: {exc})"
             self._send_json({"ok": True, "preview": preview})
+            return
+
+        if path.startswith("/api/quarantine/") and path.endswith("/download"):
+            qid = urllib.parse.unquote(path[len("/api/quarantine/") : -len("/download")])
+            if "/" in qid or "\\" in qid or ".." in qid:
+                self._send_json({"error": "ID tidak valid"}, status=400)
+                return
+            qp = (self.server.cfg["quarantine_dir"] / qid).resolve()
+            if not str(qp).startswith(str(self.server.cfg["quarantine_dir"].resolve())) or not qp.is_file():
+                self._send_json({"error": "File tidak ditemukan"}, status=404)
+                return
+            meta_row = next((x for x in list_quarantined_files(self.server.cfg["quarantine_dir"]) if x.get("id") == qid), {})
+            try:
+                zbytes, zname = soc_engine.build_safe_evidence_zip(
+                    qp,
+                    meta_row.get("original") or qid,
+                    {
+                        "quarantine_id": qid,
+                        "original_path": meta_row.get("original", "-"),
+                        "reason": meta_row.get("reason", "-"),
+                        "quarantined_at": meta_row.get("ts", "-"),
+                    },
+                )
+                self.server.store.log_audit(sess["user"], "DOWNLOAD_QUARANTINE_ZIP", qid, zname)
+                self._send_bytes(
+                    zbytes,
+                    "application/zip",
+                    extra_headers={"Content-Disposition": f'attachment; filename="{zname}"'},
+                )
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, status=500)
             return
 
         if path == "/api/intel/lookup":
@@ -718,6 +785,24 @@ class GuardianSocHandler(BaseHTTPRequestHandler):
             res = soc_engine.refresh_threat_intel_feeds(self.server.store)
             self.server.store.log_audit(sess["user"], "SYNC_THREAT_INTEL", "feeds", f"added={res.get('added', 0)}")
             self._send_json(res)
+            return
+
+        if path == "/api/intel/analyze-payload":
+            body = self._read_json_body()
+            raw_payload = str(body.get("payload", "")).strip()
+            if not raw_payload or len(raw_payload) > 32_768:
+                self._send_json({"error": "Payload kosong atau terlalu panjang (maks 32 KB)"}, status=400)
+                return
+            analysis = soc_engine.analyze_payload_forensics(
+                raw_payload, store=self.server.store, allow_geo_network=True
+            )
+            self.server.store.log_audit(
+                sess["user"],
+                "ANALYZE_PAYLOAD",
+                f"{len(analysis.get('intent_steps', []))} teknik",
+                f"urls={len(analysis.get('urls', []))}, ips={len(analysis.get('ips', []))}, domains={len(analysis.get('domains', []))}",
+            )
+            self._send_json({"ok": True, "analysis": analysis})
             return
 
         if path == "/api/simulate":
