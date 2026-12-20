@@ -1,0 +1,1190 @@
+#!/usr/bin/env python3
+"""
+Guardian SOC Core Engine:
+- SQLite Incident & Storyline Store (WAL mode, zero lock contention)
+- Live DFIR Pipeline: SIGSTOP (Freeze in RAM) -> Capture Volatile Forensics -> SIGKILL / Single-Container Pause
+- Local Threat Intelligence Feed Cache (Abuse.ch Feodo Tracker, Spamhaus DROP, URLhaus/ThreatFox)
+- Cached GeoIP / ISP / ASN Attacker Attribution
+- Strict Host-Safety Guardrails: NEVER locks down host networking, Tailscale, SSH, DNS, or internet!
+
+Pure Python 3 stdlib (zero external dependencies, minimal RAM footprint).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import html
+import ipaddress
+import json
+import os
+import pwd
+import re
+import secrets
+import shutil
+import signal
+import socket
+import sqlite3
+import ssl
+import subprocess
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+BASE_DIR = Path(__file__).resolve().parent
+DB_PATH = BASE_DIR / "soc_incidents.db"
+INCIDENTS_DIR = BASE_DIR / "incidents"
+QUARANTINE_DIR = BASE_DIR / "quarantine"
+
+# Containers that MUST NEVER be auto-paused or network-disconnected blindly
+# (prevents accidental lockout of core management/DB/proxy infrastructure)
+DEFAULT_PROTECTED_CONTAINERS = {
+    "big-bear-portainer",
+    "big-bear-dozzle",
+    "postgresql",
+    "mariadb",
+    "redis-main",
+    "immich-postgres",
+    "big-bear-umami-db-1",
+}
+
+MITRE_CATALOG: dict[str, tuple[str, str]] = {
+    "REVERSE SHELL / RCE": ("T1059", "Command and Scripting Interpreter"),
+    "DOWNLOAD-EXEC STAGER / DROPPER": ("T1105", "Ingress Tool Transfer"),
+    "DNS EXFILTRATION / C2 CALLBACK": ("T1071.004", "Application Layer Protocol: DNS"),
+    "CRYPTO-MINER": ("T1496", "Resource Hijacking"),
+    "BINARY ILEGAL (/tmp / /dev/shm / memfd)": ("T1059.004", "Unix Shell / Fileless Execution"),
+    "WEB RCE (SHELL SPAWN)": ("T1190", "Exploit Public-Facing Application"),
+    "WEBSHELL / BACKDOOR": ("T1505.003", "Server Software Component: Web Shell"),
+    "C2 OUTBOUND / PORT ASING": ("T1071", "Application Layer Protocol / C2"),
+    "WEB ATTACK (SQLi / RCE)": ("T1190", "Exploit Public-Facing Application"),
+    "DOCKER ROGUE": ("T1610", "Deploy Container"),
+    "DOCKER LIFECYCLE": ("T1610", "Container Lifecycle Event"),
+    "PRIVILEGE ESCALATION": ("T1548", "Abuse Elevation Control Mechanism"),
+    "PERSISTENCE / FIM": ("T1543", "Create or Modify System Process / Persistence"),
+    "RANSOMWARE CANARY / MASS-ENCRYPT": ("T1486", "Data Encrypted for Impact"),
+    "LATERAL MOVEMENT / INTERNAL SCAN": ("T1021", "Remote Services / Internal Pivoting"),
+    "CONTAINER ESCAPE / SECRET HARVEST": ("T1611", "Escape to Host / Credential Dumping"),
+    "KERNEL AUDITD HIT-AND-RUN": ("T1059", "Rapid Short-Lived Execution (auditd)"),
+}
+
+SECRET_REDACT_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (
+        re.compile(
+            r"(?i)((?:--?(?:pass(?:word)?|token|secret|api[-_]?key)|(?:PASS(?:WORD)?|TOKEN|SECRET|API_KEY|AUTH)=)[\s=]*)([^\s'\"&;]+)"
+        ),
+        r"\1[REDACTED]",
+    ),
+    (re.compile(r"(?i)(Bearer\s+)([A-Za-z0-9._~+/=-]{8,})"), r"\1[REDACTED]"),
+    (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b"), "[REDACTED_GH_TOKEN]"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"), "[REDACTED_GH_PAT]"),
+    (re.compile(r"\bdckr_pat_[A-Za-z0-9_-]{16,}\b"), "[REDACTED_DOCKER_PAT]"),
+    (re.compile(r"\b\d{8,12}:[A-Za-z0-9_-]{30,}\b"), "[REDACTED_TG_TOKEN]"),
+]
+
+
+def redact_secrets(text: str) -> str:
+    if not text:
+        return "-"
+    out = text
+    for pat, repl in SECRET_REDACT_PATTERNS:
+        out = pat.sub(repl, out)
+    return out
+
+
+def now_iso() -> str:
+    return datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+
+
+def run_cmd_safe(cmd: list[str], timeout: int = 6) -> str:
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        return (res.stdout or "").strip()
+    except Exception:
+        return ""
+
+
+def sha256_file(path: Path, max_bytes: int = 32 * 1024 * 1024) -> str:
+    h = hashlib.sha256()
+    read_total = 0
+    with open(path, "rb") as fh:
+        while read_total < max_bytes:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+            read_total += len(chunk)
+    return h.hexdigest()
+
+
+def is_public_ip(ip_str: str) -> bool:
+    if not ip_str or ip_str in ("-", "localhost"):
+        return False
+    try:
+        ip_obj = ipaddress.ip_address(ip_str.strip("[]"))
+        return not (
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj in ipaddress.ip_network("100.64.0.0/10")  # Tailscale CGNAT
+        )
+    except ValueError:
+        return False
+
+
+def get_soc_web_urls() -> tuple[str, str]:
+    port = os.environ.get("SOC_WEB_PORT", "8099").strip() or "8099"
+    lan_ip = os.environ.get("SOC_LAN_IP", "").strip()
+    ts_ip = os.environ.get("SOC_TAILSCALE_IP", "").strip()
+    if not lan_ip:
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.settimeout(0.5)
+            s.connect(("8.8.8.8", 80))
+            lan_ip = s.getsockname()[0]
+            s.close()
+        except Exception:
+            lan_ip = "127.0.0.1"
+    if not ts_ip:
+        out = run_cmd_safe(["ip", "-4", "-o", "addr", "show", "tailscale0"], timeout=2)
+        m = re.search(r"inet\s+(\d+\.\d+\.\d+\.\d+)", out)
+        if m:
+            ts_ip = m.group(1)
+    lan_url = f"http://{lan_ip}:{port}"
+    ts_url = f"http://{ts_ip}:{port}" if ts_ip else ""
+    return lan_url, ts_url
+
+
+# ==============================================================================
+# SQLite Storage Layer
+# ==============================================================================
+
+
+class SocStore:
+    def __init__(self, db_path: Path = DB_PATH) -> None:
+        self.db_path = db_path
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=10.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        return conn
+
+    def _init_schema(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS incidents (
+                    case_id TEXT PRIMARY KEY,
+                    created_at TEXT NOT NULL,
+                    created_ts REAL NOT NULL,
+                    severity TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    mitre_id TEXT NOT NULL DEFAULT '',
+                    mitre_name TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL,
+                    source_ip TEXT NOT NULL DEFAULT '',
+                    dest_ip TEXT NOT NULL DEFAULT '',
+                    source_geo_json TEXT NOT NULL DEFAULT '{}',
+                    threat_intel_json TEXT NOT NULL DEFAULT '{}',
+                    container_name TEXT NOT NULL DEFAULT '',
+                    container_ip TEXT NOT NULL DEFAULT '',
+                    pid TEXT NOT NULL DEFAULT '',
+                    user_name TEXT NOT NULL DEFAULT '',
+                    cmdline TEXT NOT NULL DEFAULT '',
+                    mitigation_status TEXT NOT NULL DEFAULT '',
+                    is_simulated INTEGER NOT NULL DEFAULT 0,
+                    resolved INTEGER NOT NULL DEFAULT 0,
+                    bundle_path TEXT NOT NULL DEFAULT '',
+                    storyline_json TEXT NOT NULL DEFAULT '{}'
+                );
+                CREATE INDEX IF NOT EXISTS idx_incidents_ts ON incidents(created_ts DESC);
+                CREATE INDEX IF NOT EXISTS idx_incidents_sev ON incidents(severity);
+                CREATE INDEX IF NOT EXISTS idx_incidents_cat ON incidents(category);
+
+                CREATE TABLE IF NOT EXISTS threat_intel_iocs (
+                    indicator TEXT PRIMARY KEY,
+                    ioc_type TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    malware TEXT NOT NULL DEFAULT '',
+                    confidence TEXT NOT NULL DEFAULT 'high',
+                    updated_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_iocs_type ON threat_intel_iocs(ioc_type);
+
+                CREATE TABLE IF NOT EXISTS geoip_cache (
+                    ip TEXT PRIMARY KEY,
+                    country TEXT NOT NULL DEFAULT '',
+                    country_code TEXT NOT NULL DEFAULT '',
+                    city TEXT NOT NULL DEFAULT '',
+                    isp TEXT NOT NULL DEFAULT '',
+                    asn TEXT NOT NULL DEFAULT '',
+                    rdns TEXT NOT NULL DEFAULT '',
+                    updated_ts REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS audit_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    created_ts REAL NOT NULL,
+                    actor TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    target TEXT NOT NULL,
+                    detail TEXT NOT NULL DEFAULT ''
+                );
+                """
+            )
+        try:
+            os.chmod(self.db_path, 0o600)
+        except OSError:
+            pass
+
+    def save_incident(self, rec: dict[str, Any]) -> str:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO incidents (
+                    case_id, created_at, created_ts, severity, category, mitre_id, mitre_name,
+                    title, source_ip, dest_ip, source_geo_json, threat_intel_json,
+                    container_name, container_ip, pid, user_name, cmdline,
+                    mitigation_status, is_simulated, resolved, bundle_path, storyline_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    rec["case_id"],
+                    rec["created_at"],
+                    float(rec["created_ts"]),
+                    rec["severity"],
+                    rec["category"],
+                    rec.get("mitre_id", ""),
+                    rec.get("mitre_name", ""),
+                    rec["title"],
+                    rec.get("source_ip", ""),
+                    rec.get("dest_ip", ""),
+                    json.dumps(rec.get("source_geo", {}), ensure_ascii=False),
+                    json.dumps(rec.get("threat_intel", {}), ensure_ascii=False),
+                    rec.get("container_name", ""),
+                    rec.get("container_ip", ""),
+                    str(rec.get("pid", "")),
+                    rec.get("user_name", ""),
+                    rec.get("cmdline", ""),
+                    rec.get("mitigation_status", ""),
+                    1 if rec.get("is_simulated") else 0,
+                    1 if rec.get("resolved") else 0,
+                    rec.get("bundle_path", ""),
+                    json.dumps(rec.get("storyline", {}), ensure_ascii=False),
+                ),
+            )
+        return rec["case_id"]
+
+    def list_incidents(
+        self,
+        limit: int = 80,
+        severity: str = "",
+        category: str = "",
+        query: str = "",
+        include_simulated: bool = True,
+    ) -> list[dict[str, Any]]:
+        where: list[str] = []
+        params: list[Any] = []
+        if severity:
+            where.append("UPPER(severity) = ?")
+            params.append(severity.upper())
+        if category:
+            where.append("category LIKE ?")
+            params.append(f"%{category}%")
+        if not include_simulated:
+            where.append("is_simulated = 0")
+        if query:
+            like = f"%{query}%"
+            where.append(
+                "(case_id LIKE ? OR title LIKE ? OR source_ip LIKE ? OR dest_ip LIKE ? "
+                "OR container_name LIKE ? OR cmdline LIKE ? OR mitre_id LIKE ?)"
+            )
+            params.extend([like] * 7)
+        sql = "SELECT * FROM incidents"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY created_ts DESC LIMIT ?"
+        params.append(max(1, min(limit, 500)))
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [self._row_to_dict(r) for r in rows]
+
+    def get_incident(self, case_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM incidents WHERE case_id = ?", (case_id,)).fetchone()
+        return self._row_to_dict(row) if row else None
+
+    def set_resolved(self, case_id: str, resolved: bool) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE incidents SET resolved = ? WHERE case_id = ?",
+                (1 if resolved else 0, case_id),
+            )
+            return cur.rowcount > 0
+
+    def delete_simulated_incidents(self) -> int:
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM incidents WHERE is_simulated = 1")
+            return cur.rowcount
+
+    def get_stats(self) -> dict[str, Any]:
+        with self._connect() as conn:
+            total = conn.execute("SELECT COUNT(*) FROM incidents WHERE is_simulated = 0").fetchone()[0]
+            sim_total = conn.execute("SELECT COUNT(*) FROM incidents WHERE is_simulated = 1").fetchone()[0]
+            critical = conn.execute(
+                "SELECT COUNT(*) FROM incidents WHERE is_simulated = 0 AND UPPER(severity)='CRITICAL'"
+            ).fetchone()[0]
+            high = conn.execute(
+                "SELECT COUNT(*) FROM incidents WHERE is_simulated = 0 AND UPPER(severity)='HIGH'"
+            ).fetchone()[0]
+            mitigated = conn.execute(
+                "SELECT COUNT(*) FROM incidents WHERE is_simulated = 0 AND ("
+                "mitigation_status LIKE '%AUTO-KILL%' OR mitigation_status LIKE '%PAUSED%' OR mitigation_status LIKE '%KARANTINA%')"
+            ).fetchone()[0]
+            unresolved = conn.execute(
+                "SELECT COUNT(*) FROM incidents WHERE is_simulated = 0 AND resolved = 0"
+            ).fetchone()[0]
+            iocs = conn.execute("SELECT COUNT(*) FROM threat_intel_iocs").fetchone()[0]
+            ioc_last = conn.execute("SELECT MAX(updated_at) FROM threat_intel_iocs").fetchone()[0] or 0
+            by_cat_rows = conn.execute(
+                "SELECT category, COUNT(*) as c FROM incidents WHERE is_simulated = 0 GROUP BY category ORDER BY c DESC LIMIT 8"
+            ).fetchall()
+        return {
+            "total_real": total,
+            "total_simulated": sim_total,
+            "critical": critical,
+            "high": high,
+            "auto_mitigated": mitigated,
+            "unresolved": unresolved,
+            "threat_intel_iocs": iocs,
+            "threat_intel_updated": datetime.fromtimestamp(ioc_last).strftime("%Y-%m-%d %H:%M") if ioc_last else "Belum sync",
+            "by_category": [{"category": r["category"], "count": r["c"]} for r in by_cat_rows],
+        }
+
+    def log_audit(self, actor: str, action: str, target: str, detail: str = "") -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO audit_events (created_at, created_ts, actor, action, target, detail) VALUES (?, ?, ?, ?, ?, ?)",
+                (now_iso(), time.time(), actor, action, target, detail[:400]),
+            )
+
+    def list_audit_events(self, limit: int = 40) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM audit_events ORDER BY created_ts DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def lookup_ioc(self, indicator: str) -> dict[str, Any]:
+        if not indicator or indicator in ("-", "0.0.0.0"):
+            return {"matched": False}
+        clean = indicator.strip().lower()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT indicator, ioc_type, source, malware, confidence, updated_at FROM threat_intel_iocs WHERE indicator = ?",
+                (clean,),
+            ).fetchone()
+            if row:
+                return {"matched": True, **dict(row)}
+            # Check CIDR match for IPv4 Spamhaus DROP ranges
+            try:
+                ip_obj = ipaddress.ip_address(clean)
+                if ip_obj.version == 4:
+                    cidrs = conn.execute(
+                        "SELECT indicator, ioc_type, source, malware, confidence, updated_at FROM threat_intel_iocs WHERE ioc_type = 'cidr'"
+                    ).fetchall()
+                    for c in cidrs:
+                        try:
+                            if ip_obj in ipaddress.ip_network(c["indicator"], strict=False):
+                                return {"matched": True, **dict(c)}
+                        except ValueError:
+                            continue
+            except ValueError:
+                pass
+        return {"matched": False}
+
+    def upsert_iocs(self, rows: list[tuple[str, str, str, str, str, float]]) -> int:
+        if not rows:
+            return 0
+        with self._connect() as conn:
+            conn.executemany(
+                """
+                INSERT OR REPLACE INTO threat_intel_iocs
+                (indicator, ioc_type, source, malware, confidence, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                rows,
+            )
+        return len(rows)
+
+    def get_geoip(self, ip: str, allow_network: bool = True) -> dict[str, Any]:
+        if not ip or ip in ("-", "0.0.0.0"):
+            return {}
+        clean = ip.strip("[]")
+        if not is_public_ip(clean):
+            scope = "Tailscale Mesh" if clean.startswith("100.") else ("LAN / Docker Internal" if clean.startswith(("10.", "172.", "192.168.")) else "Localhost")
+            return {"ip": clean, "country": scope, "country_code": "LOCAL", "city": "-", "isp": scope, "asn": "-", "rdns": ""}
+
+        now_ts = time.time()
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM geoip_cache WHERE ip = ?", (clean,)).fetchone()
+            if row and (now_ts - float(row["updated_ts"])) < 7 * 86400:
+                return dict(row)
+
+        rdns = ""
+        old_t = socket.getdefaulttimeout()
+        try:
+            socket.setdefaulttimeout(1.2)
+            h, _, _ = socket.gethostbyaddr(clean)
+            if h and h != clean:
+                rdns = h
+        except Exception:
+            pass
+        finally:
+            socket.setdefaulttimeout(old_t)
+
+        geo: dict[str, Any] = {
+            "ip": clean,
+            "country": "Unknown",
+            "country_code": "??",
+            "city": "-",
+            "isp": "-",
+            "asn": "-",
+            "rdns": rdns,
+            "updated_ts": now_ts,
+        }
+        if allow_network:
+            ctx = ssl.create_default_context()
+            try:
+                req = urllib.request.Request(
+                    f"https://ipwho.is/{urllib.parse.quote(clean)}",
+                    headers={"User-Agent": "mances-pc-guardian-soc/1.0"},
+                )
+                with urllib.request.urlopen(req, timeout=2.5, context=ctx) as resp:
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    if data.get("success"):
+                        conn_info = data.get("connection") or {}
+                        geo["country"] = str(data.get("country") or "Unknown")
+                        geo["country_code"] = str(data.get("country_code") or "??")
+                        geo["city"] = str(data.get("city") or "-")
+                        geo["isp"] = str(conn_info.get("isp") or conn_info.get("org") or "-")
+                        asn_num = conn_info.get("asn")
+                        geo["asn"] = f"AS{asn_num}" if asn_num else "-"
+            except Exception:
+                # Fallback lightweight hint for GitHub/MSFT ranges
+                if clean.startswith("20.205.243.") or clean.startswith("140.82."):
+                    geo["country"] = "United States"
+                    geo["country_code"] = "US"
+                    geo["isp"] = "Microsoft / GitHub"
+
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO geoip_cache
+                (ip, country, country_code, city, isp, asn, rdns, updated_ts)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    geo["ip"],
+                    geo["country"],
+                    geo["country_code"],
+                    geo["city"],
+                    geo["isp"],
+                    geo["asn"],
+                    geo["rdns"],
+                    geo["updated_ts"],
+                ),
+            )
+        return geo
+
+    @staticmethod
+    def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        for jkey, outkey in (
+            ("source_geo_json", "source_geo"),
+            ("threat_intel_json", "threat_intel"),
+            ("storyline_json", "storyline"),
+        ):
+            try:
+                d[outkey] = json.loads(d.pop(jkey) or "{}")
+            except Exception:
+                d[outkey] = {}
+        d["is_simulated"] = bool(d.get("is_simulated"))
+        d["resolved"] = bool(d.get("resolved"))
+        return d
+
+
+# ==============================================================================
+# Local Threat Intelligence Feed Sync (Free, Public, Zero-API-Key)
+# ==============================================================================
+
+
+def refresh_threat_intel_feeds(store: SocStore) -> dict[str, Any]:
+    """Download lightweight high-confidence public Threat Intel feeds into local SQLite."""
+    ctx = ssl.create_default_context()
+    now_ts = time.time()
+    summary: dict[str, Any] = {"ok": True, "added": 0, "sources": {}}
+    rows: list[tuple[str, str, str, str, str, float]] = []
+
+    feeds = [
+        (
+            "feodo_c2",
+            "https://feodotracker.abuse.ch/downloads/ipblocklist_recommended.txt",
+            "ip",
+            "Botnet C2 (FeodoTracker)",
+        ),
+        (
+            "spamhaus_drop",
+            "https://www.spamhaus.org/drop/drop.txt",
+            "cidr",
+            "Hijacked/Botnet Range (Spamhaus DROP)",
+        ),
+        (
+            "urlhaus_recent",
+            "https://urlhaus.abuse.ch/downloads/text_online/",
+            "host",
+            "Malware Distribution Host (URLhaus)",
+        ),
+    ]
+
+    for name, url, kind, default_malware in feeds:
+        count = 0
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "mances-pc-guardian-soc/1.0"})
+            with urllib.request.urlopen(req, timeout=12, context=ctx) as resp:
+                text = resp.read(2 * 1024 * 1024).decode("utf-8", errors="replace")
+            for raw in text.splitlines():
+                line = raw.strip()
+                if not line or line.startswith(("#", ";")):
+                    continue
+                if kind == "ip":
+                    ip = line.split()[0]
+                    try:
+                        ipaddress.ip_address(ip)
+                        rows.append((ip, "ip", name, default_malware, "high", now_ts))
+                        count += 1
+                    except ValueError:
+                        continue
+                elif kind == "cidr":
+                    cidr = line.split(";")[0].strip()
+                    try:
+                        ipaddress.ip_network(cidr, strict=False)
+                        rows.append((cidr, "cidr", name, default_malware, "high", now_ts))
+                        count += 1
+                    except ValueError:
+                        continue
+                elif kind == "host":
+                    if count >= 2500:
+                        break
+                    try:
+                        parsed = urllib.parse.urlparse(line)
+                        host = (parsed.hostname or "").lower()
+                        if not host:
+                            continue
+                        try:
+                            ipaddress.ip_address(host)
+                            itype = "ip"
+                        except ValueError:
+                            itype = "domain"
+                        rows.append((host, itype, name, default_malware, "medium", now_ts))
+                        count += 1
+                    except Exception:
+                        continue
+            summary["sources"][name] = {"status": "ok", "count": count}
+        except Exception as exc:
+            summary["sources"][name] = {"status": f"error:{type(exc).__name__}", "count": 0}
+
+    if rows:
+        # Deduplicate keeping first (highest confidence)
+        seen: dict[str, tuple[str, str, str, str, str, float]] = {}
+        for r in rows:
+            if r[0] not in seen:
+                seen[r[0]] = r
+        summary["added"] = store.upsert_iocs(list(seen.values()))
+    return summary
+
+
+# ==============================================================================
+# Live DFIR Capture: SIGSTOP -> Capture Volatile RAM Forensics -> SIGKILL
+# ==============================================================================
+
+
+def _read_proc_cmdline(pid: str) -> str:
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+        cmd = " ".join(p.decode("utf-8", errors="replace") for p in raw.split(b"\x00") if p).strip()
+        return redact_secrets(cmd) if cmd else "-"
+    except OSError:
+        return "-"
+
+
+def _read_proc_basic(pid: str) -> dict[str, str]:
+    pdir = Path(f"/proc/{pid}")
+    info = {"pid": pid, "ppid": "0", "user": "-", "comm": "-", "cmdline": "-", "exe": "-", "cwd": "-", "rss_kb": "0"}
+    try:
+        info["comm"] = (pdir / "comm").read_text(encoding="utf-8", errors="replace").strip() or "-"
+    except OSError:
+        pass
+    info["cmdline"] = _read_proc_cmdline(pid)
+    try:
+        info["exe"] = os.readlink(pdir / "exe")
+    except OSError:
+        pass
+    try:
+        info["cwd"] = os.readlink(pdir / "cwd")
+    except OSError:
+        pass
+    try:
+        st = (pdir / "status").read_text(encoding="utf-8", errors="replace")
+        m_p = re.search(r"^PPid:\s*(\d+)", st, re.MULTILINE)
+        if m_p:
+            info["ppid"] = m_p.group(1)
+        m_u = re.search(r"^Uid:\s*(\d+)", st, re.MULTILINE)
+        if m_u:
+            uid_i = int(m_u.group(1))
+            try:
+                info["user"] = pwd.getpwuid(uid_i).pw_name
+            except KeyError:
+                info["user"] = f"uid:{uid_i}"
+        m_r = re.search(r"^VmRSS:\s*(\d+)", st, re.MULTILINE)
+        if m_r:
+            info["rss_kb"] = m_r.group(1)
+    except OSError:
+        pass
+    return info
+
+
+def build_process_tree(pid_str: str) -> dict[str, Any]:
+    """Build full ancestry chain (root -> ... -> target) + immediate children for Storyline."""
+    ancestry: list[dict[str, str]] = []
+    cur = pid_str
+    visited: set[str] = set()
+    for _ in range(10):
+        if not cur or not cur.isdigit() or cur == "0" or cur in visited:
+            break
+        visited.add(cur)
+        node = _read_proc_basic(cur)
+        ancestry.append(node)
+        if cur == "1":
+            break
+        cur = node["ppid"]
+    ancestry.reverse()
+
+    children: list[dict[str, str]] = []
+    out = run_cmd_safe(["ps", "-eo", "pid,ppid,comm"], timeout=4)
+    for line in out.splitlines()[1:]:
+        parts = line.strip().split(None, 2)
+        if len(parts) == 3 and parts[1] == pid_str:
+            children.append(_read_proc_basic(parts[0]))
+            if len(children) >= 8:
+                break
+    return {"ancestry": ancestry, "children": children}
+
+
+def capture_volatile_proc_artifacts(pid_str: str, bundle_dir: Path) -> dict[str, Any]:
+    """Capture /proc/<pid> volatile RAM artifacts while process is frozen via SIGSTOP."""
+    artifacts: dict[str, Any] = {
+        "pid": pid_str,
+        "exe": "-",
+        "exe_deleted_or_memfd": False,
+        "exe_sha256": "-",
+        "ram_binary_saved": "",
+        "cwd": "-",
+        "open_fds": [],
+        "suspicious_maps": [],
+        "sockets": [],
+        "env_keys": [],
+        "process_tree": {"ancestry": [], "children": []},
+    }
+    if not pid_str or not pid_str.isdigit():
+        return artifacts
+
+    pdir = Path(f"/proc/{pid_str}")
+    if not pdir.is_dir():
+        return artifacts
+
+    artifacts["process_tree"] = build_process_tree(pid_str)
+    basic = _read_proc_basic(pid_str)
+    artifacts["exe"] = basic["exe"]
+    artifacts["cwd"] = basic["cwd"]
+    artifacts["user"] = basic["user"]
+    artifacts["cmdline"] = basic["cmdline"]
+    artifacts["comm"] = basic["comm"]
+    artifacts["rss_kb"] = basic["rss_kb"]
+
+    # 1. Binary hash & rescue of deleted/memfd in-RAM binary BEFORE kill!
+    exe_link = basic["exe"]
+    is_deleted = ("(deleted)" in exe_link) or ("memfd:" in exe_link) or exe_link.startswith(("/tmp/", "/dev/shm/", "/var/tmp/"))
+    artifacts["exe_deleted_or_memfd"] = is_deleted
+    exe_proc_path = pdir / "exe"
+    try:
+        artifacts["exe_sha256"] = sha256_file(exe_proc_path)
+        if is_deleted:
+            dest_bin = bundle_dir / f"ram_binary_pid{pid_str}.bin.quarantined"
+            with open(exe_proc_path, "rb") as src_f, open(dest_bin, "wb") as dst_f:
+                copied = 0
+                while copied < 15 * 1024 * 1024:
+                    chunk = src_f.read(65536)
+                    if not chunk:
+                        break
+                    dst_f.write(chunk)
+                    copied += len(chunk)
+            os.chmod(dest_bin, 0o000)
+            artifacts["ram_binary_saved"] = str(dest_bin)
+    except OSError:
+        pass
+
+    # 2. Open File Descriptors (shows touched files, pipes, sockets)
+    fd_dir = pdir / "fd"
+    try:
+        for fd_item in sorted(fd_dir.iterdir(), key=lambda x: int(x.name) if x.name.isdigit() else 9999)[:40]:
+            try:
+                target = os.readlink(fd_item)
+                artifacts["open_fds"].append(f"fd/{fd_item.name} -> {target}")
+            except OSError:
+                continue
+    except OSError:
+        pass
+
+    # 3. Suspicious Memory Maps (memfd, /tmp, /dev/shm, deleted executable pages)
+    try:
+        maps_txt = (pdir / "maps").read_text(encoding="utf-8", errors="replace")
+        seen_maps: set[str] = set()
+        for mline in maps_txt.splitlines():
+            if any(k in mline for k in ("memfd:", "/tmp/", "/dev/shm/", "/var/tmp/", "(deleted)")):
+                clean_m = mline.strip()[:160]
+                if clean_m not in seen_maps:
+                    seen_maps.add(clean_m)
+                    artifacts["suspicious_maps"].append(clean_m)
+                    if len(artifacts["suspicious_maps"]) >= 15:
+                        break
+    except OSError:
+        pass
+
+    # 4. Environment Variable NAMES ONLY (never values — zero secret leakage!)
+    try:
+        raw_env = (pdir / "environ").read_bytes()
+        keys = []
+        for entry in raw_env.split(b"\x00"):
+            if b"=" in entry:
+                k = entry.split(b"=", 1)[0].decode("utf-8", errors="replace")
+                if k:
+                    keys.append(k)
+        artifacts["env_keys"] = sorted(set(keys))[:35]
+    except OSError:
+        pass
+
+    # 5. Active sockets for PID
+    ss_out = run_cmd_safe(["ss", "-tnpH"], timeout=4)
+    for line in ss_out.splitlines():
+        if f"pid={pid_str}," in line or f"pid={pid_str})" in line:
+            parts = line.split(None, 5)
+            if len(parts) >= 5:
+                artifacts["sockets"].append(f"{parts[0]} {parts[3]} -> {parts[4]}")
+                if len(artifacts["sockets"]) >= 10:
+                    break
+
+    return artifacts
+
+
+def correlate_recent_logs(container_name: str = "", source_ip: str = "", web_containers: list[str] | None = None) -> dict[str, list[str]]:
+    """Gather ±2m correlated log lines from Nginx, container, auth.log, and auditd (if present)."""
+    logs: dict[str, list[str]] = {}
+    web_c = web_containers or ["nginx"]
+
+    # 1. Nginx recent logs (prioritize lines matching source_ip or POST/PUT/4xx/5xx)
+    for cname in web_c[:2]:
+        out = run_cmd_safe(["docker", "logs", "--since", "2m", "--tail", "40", cname], timeout=4)
+        if out:
+            lines = out.splitlines()
+            if source_ip:
+                matched = [l for l in lines if source_ip in l]
+                logs[f"web:{cname}"] = (matched or lines)[-12:]
+            else:
+                logs[f"web:{cname}"] = lines[-10:]
+
+    # 2. Offending container recent logs
+    if container_name and container_name not in web_c:
+        cout = run_cmd_safe(["docker", "logs", "--since", "3m", "--tail", "25", container_name], timeout=4)
+        if cout:
+            logs[f"docker:{container_name}"] = cout.splitlines()[-12:]
+
+    # 3. Kernel auditd recent execve lines (if readable)
+    audit_path = Path("/var/log/audit/audit.log")
+    if audit_path.is_file() and os.access(audit_path, os.R_OK):
+        try:
+            with open(audit_path, "rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                sz = fh.tell()
+                fh.seek(max(0, sz - 24576))
+                tail_txt = fh.read().decode("utf-8", errors="replace")
+            alines = [l for l in tail_txt.splitlines() if "guardian_" in l or "EXECVE" in l]
+            if alines:
+                logs["auditd"] = [redact_secrets(l[:200]) for l in alines[-10:]]
+        except OSError:
+            pass
+
+    return logs
+
+
+def resolve_container_for_pid(pid_str: str) -> tuple[str, str]:
+    """Return (container_name, container_ip) for a host PID, or ('', '') if host OS."""
+    try:
+        cgroup = Path(f"/proc/{pid_str}/cgroup").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return "", ""
+    m = re.search(r"(?:docker[-/]|containers/|cri-containerd-)([0-9a-f]{12,64})", cgroup)
+    if not m:
+        return "", ""
+    cid_prefix = m.group(1)[:12]
+    out = run_cmd_safe(["docker", "ps", "--no-trunc", "--format", "{{.ID}}\t{{.Names}}"], timeout=5)
+    cname = ""
+    for line in out.splitlines():
+        parts = line.strip().split("\t", 1)
+        if len(parts) == 2 and parts[0].startswith(cid_prefix):
+            cname = parts[1]
+            break
+    if not cname:
+        return "", ""
+    insp = run_cmd_safe(["docker", "inspect", cname], timeout=5)
+    cip = "-"
+    if insp:
+        try:
+            info = json.loads(insp)[0]
+            nets = (info.get("NetworkSettings") or {}).get("Networks") or {}
+            for _, nd in nets.items():
+                if (nd or {}).get("IPAddress"):
+                    cip = nd["IPAddress"]
+                    break
+        except Exception:
+            pass
+    return cname, cip
+
+
+def safe_contain_container(container_name: str, isolate_network: bool = False) -> tuple[bool, str]:
+    """
+    Reversibly contain ONLY the single offending Docker container.
+    HOST SAFETY GUARANTEE: NEVER modifies host NICs, Tailscale, SSH, DNS, or host UFW!
+    Protected infrastructure containers are never blindly paused.
+    """
+    if not container_name:
+        return False, "Tidak ada container target"
+    protected_raw = os.environ.get("SOC_PROTECTED_CONTAINERS", "")
+    protected = set(DEFAULT_PROTECTED_CONTAINERS) | {c.strip() for c in protected_raw.split(",") if c.strip()}
+    if container_name in protected:
+        return False, f"PROTECTED ({container_name}) — Alert Only (anti-lockout)"
+
+    p_out = run_cmd_safe(["docker", "pause", container_name], timeout=8)
+    paused = container_name in p_out
+    actions: list[str] = []
+    if paused:
+        actions.append(f"CONTAINER PAUSED ({container_name}) ✅")
+
+    if isolate_network and paused:
+        insp = run_cmd_safe(["docker", "inspect", container_name], timeout=5)
+        if insp:
+            try:
+                info = json.loads(insp)[0]
+                net_mode = (info.get("HostConfig") or {}).get("NetworkMode") or ""
+                if net_mode != "host":
+                    nets = list(((info.get("NetworkSettings") or {}).get("Networks") or {}).keys())
+                    for nname in nets:
+                        if nname and nname != "host":
+                            run_cmd_safe(["docker", "network", "disconnect", nname, container_name], timeout=6)
+                            actions.append(f"NET-ISOLATED:{nname}")
+            except Exception:
+                pass
+
+    if actions:
+        return True, " + ".join(actions)
+    return False, f"Gagal pause {container_name}"
+
+
+def freeze_collect_and_kill(
+    pid_str: str,
+    bundle_dir: Path,
+    auto_mitigate: bool = True,
+    dry_run: bool = False,
+    isolate_container_net: bool = False,
+) -> tuple[dict[str, Any], str, str, str]:
+    """
+    Enterprise DFIR response:
+    1. SIGSTOP (freeze in RAM in < 1ms)
+    2. Capture full volatile /proc/<pid> forensics + process tree + deleted binary
+    3. SIGKILL process (and reversibly pause single offending container if containerized)
+    Returns (artifacts, mitigation_status, container_name, container_ip).
+    """
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(bundle_dir, 0o700)
+    except OSError:
+        pass
+
+    cname, cip = resolve_container_for_pid(pid_str) if pid_str.isdigit() else ("", "")
+    my_pid = os.getpid()
+    froze = False
+
+    if pid_str.isdigit() and int(pid_str) > 1 and int(pid_str) != my_pid and auto_mitigate and not dry_run:
+        try:
+            os.kill(int(pid_str), signal.SIGSTOP)
+            froze = True
+        except (ProcessLookupError, PermissionError, OSError):
+            froze = False
+
+    # Capture volatile RAM state while frozen!
+    artifacts = capture_volatile_proc_artifacts(pid_str, bundle_dir)
+
+    if not auto_mitigate:
+        if froze:
+            try:
+                os.kill(int(pid_str), signal.SIGCONT)
+            except OSError:
+                pass
+        return artifacts, "Alert Only (DFIR Captured)", cname, cip
+
+    if dry_run:
+        return artifacts, "Akan SIGSTOP->DFIR->SIGKILL (dry-run)", cname, cip
+
+    # Execute final kill / single-container pause
+    status = "Alert Only"
+    if pid_str.isdigit() and int(pid_str) > 1 and int(pid_str) != my_pid:
+        prefix = "SIGSTOP→DFIR→" if froze else "DFIR→"
+        try:
+            os.kill(int(pid_str), signal.SIGKILL)
+            status = f"{prefix}AUTO-KILLED (SIGKILL) ✅"
+            if cname:
+                ok_c, c_msg = safe_contain_container(cname, isolate_network=isolate_container_net)
+                if ok_c:
+                    status = f"{prefix}AUTO-KILLED + {c_msg}"
+        except ProcessLookupError:
+            status = f"{prefix}Proses sudah berhenti"
+        except PermissionError:
+            if cname:
+                _, status = safe_contain_container(cname, isolate_network=isolate_container_net)
+            else:
+                status = "DFIR Captured (Butuh root untuk kill)"
+        except Exception as exc:
+            status = f"Gagal kill ({type(exc).__name__})"
+
+    return artifacts, status, cname, cip
+
+
+# ==============================================================================
+# Case & Storyline Builder
+# ==============================================================================
+
+
+def generate_case_id() -> str:
+    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    rand = secrets.token_hex(2).upper()
+    return f"CASE-{ts}-{rand}"
+
+
+def render_storyline_markdown(rec: dict[str, Any]) -> str:
+    sl = rec.get("storyline", {})
+    geo = rec.get("source_geo", {})
+    ti = rec.get("threat_intel", {})
+    lines = [
+        f"# {rec['case_id']} — {rec['title']}",
+        "",
+        f"- **Waktu:** {rec['created_at']}",
+        f"- **Severity:** `{rec['severity']}`",
+        f"- **Kategori:** `{rec['category']}`",
+        f"- **MITRE ATT&CK:** `{rec.get('mitre_id', '-')}` — {rec.get('mitre_name', '-')}",
+        f"- **Mitigasi:** {rec.get('mitigation_status', '-')}",
+        f"- **Simulasi:** {'Ya' if rec.get('is_simulated') else 'Tidak (Insiden Nyata)'}",
+        "",
+        "## 1. Attribution & Threat Intelligence",
+        f"- **Source / Attacker IP:** `{rec.get('source_ip') or '-'}`",
+        f"- **Destination / C2 IP:** `{rec.get('dest_ip') or '-'}`",
+        f"- **GeoIP / ISP:** {geo.get('country', '-')} ({geo.get('country_code', '-')}) · {geo.get('city', '-')} · {geo.get('isp', '-')} ({geo.get('asn', '-')})",
+        f"- **Threat Intel Match:** {'⚠️ MATCH (' + str(ti.get('source', '')) + ' — ' + str(ti.get('malware', '')) + ')' if ti.get('matched') else 'Tidak terdaftar di feed IOC lokal'}",
+        f"- **Container:** `{rec.get('container_name') or 'Host OS'}` (`{rec.get('container_ip') or '-'}`)",
+        "",
+        "## 2. Kronologi Serangan (Storyline)",
+    ]
+    for step in sl.get("timeline", []):
+        lines.append(f"1. **[{step.get('stage', 'STEP')}]** {step.get('detail', '-')}")
+
+    tree = sl.get("process_tree", {})
+    if tree.get("ancestry"):
+        lines.extend(["", "## 3. Pohon Proses (Process Lineage)", "```text"])
+        for idx, n in enumerate(tree["ancestry"]):
+            indent = "  " * idx + ("└─► " if idx > 0 else "")
+            lines.append(f"{indent}{n.get('comm', '-')} (PID {n.get('pid', '-')}, user={n.get('user', '-')}) :: {n.get('cmdline', '-')}")
+        lines.append("```")
+
+    vol = sl.get("volatile_ram", {})
+    if vol:
+        lines.extend(
+            [
+                "",
+                "## 4. Bukti RAM Volatile (Diambil Sebelum Kill)",
+                f"- **Binary:** `{vol.get('exe', '-')}` (SHA-256: `{vol.get('exe_sha256', '-')}`)",
+                f"- **Workdir (CWD):** `{vol.get('cwd', '-')}`",
+                f"- **Deleted/Memfd Binary Diselamatkan:** `{vol.get('ram_binary_saved') or 'Tidak ada'}`",
+            ]
+        )
+        if vol.get("open_fds"):
+            lines.append("- **Open FDs (sample):** `" + "`, `".join(vol["open_fds"][:8]) + "`")
+        if vol.get("suspicious_maps"):
+            lines.append("- **Suspicious Memory Maps:** `" + "`, `".join(vol["suspicious_maps"][:5]) + "`")
+        if vol.get("sockets"):
+            lines.append("- **Active Sockets:** `" + "`, `".join(vol["sockets"][:5]) + "`")
+
+    logs = sl.get("correlated_logs", {})
+    if logs:
+        lines.extend(["", "## 5. Korelasi Log Sekitar Kejadian"])
+        for src, llist in logs.items():
+            lines.append(f"### {src}")
+            lines.append("```text")
+            lines.extend(llist[:12])
+            lines.append("```")
+    return "\n".join(lines) + "\n"
+
+
+def record_incident(
+    store: SocStore,
+    *,
+    severity: str,
+    category: str,
+    title: str,
+    mitigation_status: str,
+    source_ip: str = "",
+    dest_ip: str = "",
+    container_name: str = "",
+    container_ip: str = "",
+    pid: str = "",
+    user_name: str = "",
+    cmdline: str = "",
+    reason: str = "",
+    volatile_artifacts: dict[str, Any] | None = None,
+    correlated_logs: dict[str, list[str]] | None = None,
+    extra_timeline: list[dict[str, str]] | None = None,
+    is_simulated: bool = False,
+    allow_geo_network: bool = True,
+    case_id: str | None = None,
+    bundle_dir: Path | None = None,
+) -> dict[str, Any]:
+    cid = case_id or generate_case_id()
+    bdir = bundle_dir or (INCIDENTS_DIR / cid)
+    bdir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(bdir, 0o700)
+    except OSError:
+        pass
+
+    mitre_id, mitre_name = MITRE_CATALOG.get(category, ("T1059", "Suspicious Activity"))
+    lookup_ip = dest_ip if is_public_ip(dest_ip) else (source_ip if is_public_ip(source_ip) else (source_ip or dest_ip))
+    geo = store.get_geoip(lookup_ip, allow_network=(allow_geo_network and not is_simulated)) if lookup_ip else {}
+    ti = store.lookup_ioc(lookup_ip) if lookup_ip else {"matched": False}
+    if not ti.get("matched") and volatile_artifacts and volatile_artifacts.get("exe_sha256", "-") != "-":
+        ti_hash = store.lookup_ioc(volatile_artifacts["exe_sha256"])
+        if ti_hash.get("matched"):
+            ti = ti_hash
+
+    vol = volatile_artifacts or {}
+    timeline: list[dict[str, str]] = []
+    if extra_timeline:
+        timeline.extend(extra_timeline)
+    else:
+        if source_ip:
+            geo_txt = f" ({geo.get('country_code', '')} · {geo.get('isp', '')})" if geo.get("country_code") else ""
+            timeline.append({"stage": "ORIGIN", "detail": f"Aktivitas berasal dari IP {source_ip}{geo_txt}"})
+        if container_name:
+            timeline.append({"stage": "SCOPE", "detail": f"Terjadi di container Docker '{container_name}' ({container_ip or '-'})"})
+        if pid or cmdline:
+            timeline.append(
+                {
+                    "stage": "EXECUTION",
+                    "detail": f"PID {pid or '-'} ({user_name or '-'}) menjalankan: {redact_secrets(cmdline)[:180]}",
+                }
+            )
+        if dest_ip:
+            timeline.append({"stage": "NETWORK", "detail": f"Koneksi/tujuan ke {dest_ip}"})
+        if reason:
+            timeline.append({"stage": "DETECTION", "detail": reason})
+        timeline.append({"stage": "MITIGATION", "detail": mitigation_status})
+
+    storyline = {
+        "reason": reason,
+        "timeline": timeline,
+        "process_tree": vol.get("process_tree", {}),
+        "volatile_ram": {k: v for k, v in vol.items() if k != "process_tree"},
+        "correlated_logs": correlated_logs or {},
+    }
+
+    rec: dict[str, Any] = {
+        "case_id": cid,
+        "created_at": now_iso(),
+        "created_ts": time.time(),
+        "severity": severity.upper(),
+        "category": category,
+        "mitre_id": mitre_id,
+        "mitre_name": mitre_name,
+        "title": title,
+        "source_ip": source_ip,
+        "dest_ip": dest_ip,
+        "source_geo": geo,
+        "threat_intel": ti,
+        "container_name": container_name,
+        "container_ip": container_ip,
+        "pid": str(pid),
+        "user_name": user_name,
+        "cmdline": redact_secrets(cmdline),
+        "mitigation_status": mitigation_status,
+        "is_simulated": is_simulated,
+        "resolved": ("RESOLVED" in mitigation_status.upper()) or ("TERHAPUS" in title.upper()),
+        "bundle_path": str(bdir),
+        "storyline": storyline,
+    }
+
+    # Save JSON + Markdown forensic bundle to disk (chmod 600)
+    try:
+        jpath = bdir / "storyline.json"
+        mpath = bdir / "storyline.md"
+        jpath.write_text(json.dumps(rec, indent=2, ensure_ascii=False), encoding="utf-8")
+        mpath.write_text(render_storyline_markdown(rec), encoding="utf-8")
+        os.chmod(jpath, 0o600)
+        os.chmod(mpath, 0o600)
+    except OSError:
+        pass
+
+    store.save_incident(rec)
+    return rec
+
+
+def format_storyline_telegram_footer(rec: dict[str, Any]) -> str:
+    """Compact Storyline + Attribution + Web SOC link appended to Telegram alerts."""
+    cid = rec["case_id"]
+    geo = rec.get("source_geo") or {}
+    ti = rec.get("threat_intel") or {}
+    lan_url, ts_url = get_soc_web_urls()
+    parts = [f"🆔 <b>Case:</b> <code>{html.escape(cid)}</code> · <code>{html.escape(rec.get('mitre_id', '-'))}</code>"]
+    if geo.get("country") and geo.get("country_code") not in ("", "LOCAL", "??"):
+        parts.append(
+            f"🌍 <b>Lokasi/ISP:</b> {html.escape(str(geo.get('country')))} ({html.escape(str(geo.get('city', '-')))}) · "
+            f"{html.escape(str(geo.get('isp', '-'))[:40])}"
+        )
+    if ti.get("matched"):
+        parts.append(
+            f"☠️ <b>Threat Intel:</b> COCOK di <code>{html.escape(str(ti.get('source', '')))}</code> "
+            f"({html.escape(str(ti.get('malware', '')))})"
+        )
+    vol = (rec.get("storyline") or {}).get("volatile_ram") or {}
+    if vol.get("ram_binary_saved"):
+        parts.append(f"🧠 <b>RAM Binary Diselamatkan:</b> <code>SHA256 {html.escape(str(vol.get('exe_sha256', ''))[:16])}…</code>")
+    parts.append(f"🔎 <b>Storyline Web:</b> <code>{html.escape(lan_url)}/#case/{html.escape(cid)}</code>")
+    if ts_url:
+        parts.append(f"🔐 <b>Via Tailscale:</b> <code>{html.escape(ts_url)}/#case/{html.escape(cid)}</code>")
+    return "\n".join(parts)

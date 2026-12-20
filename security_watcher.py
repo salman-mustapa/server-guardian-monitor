@@ -54,6 +54,36 @@ DIVIDER = "━━━━━━━━━━━━━━━━━━━━━━"
 
 sys.path.insert(0, str(BASE_DIR))
 import monitor  # noqa: E402
+import soc_engine  # noqa: E402
+
+_SOC_STORE: soc_engine.SocStore | None = None
+
+
+def _get_soc_store() -> soc_engine.SocStore | None:
+    global _SOC_STORE
+    if os.environ.get("SOC_DISABLE_STORE", "").lower() in ("1", "true"):
+        return None
+    try:
+        if _SOC_STORE is None:
+            _SOC_STORE = soc_engine.SocStore()
+        return _SOC_STORE
+    except Exception:
+        return None
+
+
+def _record_storyline_and_decorate(msg: str, dry_run: bool, **kwargs: Any) -> str:
+    """Record incident into Guardian SOC SQLite & append Case ID + Web Storyline URL to Telegram alert."""
+    if dry_run:
+        return msg
+    store = _get_soc_store()
+    if store is None:
+        return msg
+    try:
+        rec = soc_engine.record_incident(store, **kwargs)
+        footer = soc_engine.format_storyline_telegram_footer(rec)
+        return f"{msg}\n\n{DIVIDER}\n{footer}"
+    except Exception:
+        return msg
 
 # ==============================================================================
 # Detection Signatures & Rules
@@ -894,23 +924,29 @@ def find_container_for_pid(pid_str: str) -> str | None:
 
 
 def pause_docker_container(container_name: str) -> tuple[bool, str]:
-    """Freeze a compromised container instantly via cgroup freezer (reversible with docker unpause)."""
-    proc = monitor._run_cmd(["docker", "pause", container_name], timeout=8)
-    if container_name in proc:
-        return True, f"CONTAINER PAUSED ({container_name}) ✅"
-    return False, f"Gagal pause {container_name}"
+    """Safely freeze ONLY a single compromised container (respects protected list, never locks down host)."""
+    return soc_engine.safe_contain_container(container_name, isolate_network=False)
 
 
 def try_kill_process(pid_str: str) -> tuple[bool, str, str | None]:
-    """Kill rogue process; if permission denied inside a Docker container, auto-pause the container."""
+    """DFIR kill: SIGSTOP (freeze in RAM) -> SIGKILL; if containerized/permission-denied, safely pause container."""
     container_name = find_container_for_pid(pid_str)
+    froze = False
     try:
-        os.kill(int(pid_str), signal.SIGKILL)
+        pid_i = int(pid_str)
+        if pid_i > 1 and pid_i != os.getpid():
+            try:
+                os.kill(pid_i, signal.SIGSTOP)
+                froze = True
+            except OSError:
+                pass
+            os.kill(pid_i, signal.SIGKILL)
+        prefix = "SIGSTOP→" if froze else ""
         if container_name:
             ok_p, p_msg = pause_docker_container(container_name)
             if ok_p:
-                return True, f"AUTO-KILLED + {p_msg}", container_name
-        return True, "AUTO-KILLED (SIGKILL) ✅", container_name
+                return True, f"{prefix}AUTO-KILLED + {p_msg}", container_name
+        return True, f"{prefix}AUTO-KILLED (SIGKILL) ✅", container_name
     except ProcessLookupError:
         return True, "Proses sudah berhenti", container_name
     except PermissionError:
@@ -1015,8 +1051,17 @@ def check_processes(cfg: dict[str, Any], state: dict[str, Any], dry_run: bool) -
         if key in alerted:
             continue
 
-        # Collect full forensic evidence BEFORE killing the PID
+        # Collect full forensic evidence & volatile RAM snapshot BEFORE killing the PID
         forensics = collect_pid_forensics(proc["pid"])
+        cid = soc_engine.generate_case_id()
+        bdir = soc_engine.INCIDENTS_DIR / cid
+        vol_art: dict[str, Any] = {}
+        if not dry_run:
+            try:
+                bdir.mkdir(parents=True, exist_ok=True)
+                vol_art = soc_engine.capture_volatile_proc_artifacts(proc["pid"], bdir)
+            except Exception:
+                vol_art = {}
 
         action_status = "Alert Only"
         container_name: str | None = forensics.get("container_name") or None
@@ -1035,6 +1080,28 @@ def check_processes(cfg: dict[str, Any], state: dict[str, Any], dry_run: bool) -
 
         msg = format_process_alert(
             cfg["hostname"], finding, action_status, container_name=container_name, forensics=forensics
+        )
+        msg = _record_storyline_and_decorate(
+            msg,
+            dry_run=dry_run,
+            case_id=cid,
+            bundle_dir=bdir,
+            severity=finding.get("severity", "CRITICAL"),
+            category=finding["category"],
+            title=f"Proses Berbahaya: {finding['category']} ({proc['comm']})",
+            mitigation_status=action_status,
+            container_name=container_name or "",
+            container_ip=forensics.get("container_ip", ""),
+            pid=proc["pid"],
+            user_name=proc["user"],
+            cmdline=proc.get("args", ""),
+            reason=finding["reason"],
+            volatile_artifacts=vol_art,
+            correlated_logs=soc_engine.correlate_recent_logs(
+                container_name=container_name or "", web_containers=cfg.get("web_containers")
+            )
+            if not dry_run
+            else {},
         )
         dispatch_alert(cfg, state, msg, dry_run=dry_run)
         alerts.append(msg)
@@ -1279,6 +1346,23 @@ def check_files(cfg: dict[str, Any], state: dict[str, Any], dry_run: bool) -> li
             action_status,
             q_path,
             file_forensics=file_forensics,
+        )
+        msg = _record_storyline_and_decorate(
+            msg,
+            dry_run=dry_run,
+            severity="HIGH" if "AUTO-KARANTINA" in action_status else "CRITICAL",
+            category="WEBSHELL / BACKDOOR",
+            title=f"File Backdoor: {threat_type} ({Path(p_str).name})",
+            mitigation_status=action_status,
+            source_ip=file_forensics.get("upload_ip", ""),
+            user_name=file_forensics.get("owner", ""),
+            cmdline=p_str,
+            reason=f"{detail} | SHA256={file_sha[:24]} | Karantina={q_path or '-'}",
+            correlated_logs=soc_engine.correlate_recent_logs(
+                source_ip=file_forensics.get("upload_ip", ""), web_containers=cfg.get("web_containers")
+            )
+            if not dry_run
+            else {},
         )
         dispatch_alert(cfg, state, msg, dry_run=dry_run)
         alerts.append(msg)
@@ -1538,6 +1622,15 @@ def check_network_c2(cfg: dict[str, Any], state: dict[str, Any], dry_run: bool) 
         first_hit = fresh_c2[0]
         first_pid = str(first_hit.get("pid", "-"))
         should_kill = bool(first_hit.get("auto_kill", True))
+        cid = soc_engine.generate_case_id()
+        bdir = soc_engine.INCIDENTS_DIR / cid
+        vol_art: dict[str, Any] = {}
+        if not dry_run and first_pid.isdigit():
+            try:
+                bdir.mkdir(parents=True, exist_ok=True)
+                vol_art = soc_engine.capture_volatile_proc_artifacts(first_pid, bdir)
+            except Exception:
+                vol_art = {}
         if should_kill and cfg["auto_mitigate"] and first_pid.isdigit():
             if not dry_run:
                 _, action_status, killed_c = try_kill_process(first_pid)
@@ -1546,6 +1639,32 @@ def check_network_c2(cfg: dict[str, Any], state: dict[str, Any], dry_run: bool) 
             else:
                 action_status = "Akan AUTO-KILL (dry-run)"
         msg = format_network_c2_alert(cfg["hostname"], fresh_c2, [], action_status=action_status)
+        msg = _record_storyline_and_decorate(
+            msg,
+            dry_run=dry_run,
+            case_id=cid,
+            bundle_dir=bdir,
+            severity="CRITICAL" if should_kill else "HIGH",
+            category="C2 OUTBOUND / PORT ASING",
+            title=f"Koneksi Outbound C2: {first_hit.get('comm', '-')} -> {first_hit.get('remote', '-')}",
+            mitigation_status=action_status,
+            source_ip=first_hit.get("local", "").rsplit(":", 1)[0].strip("[]"),
+            dest_ip=first_hit.get("remote_ip", ""),
+            container_name=first_hit.get("container_name", ""),
+            container_ip=first_hit.get("container_ip", ""),
+            pid=first_pid,
+            user_name=first_hit.get("user", ""),
+            cmdline=first_hit.get("cmdline", ""),
+            reason=first_hit.get("reason", ""),
+            volatile_artifacts=vol_art,
+            correlated_logs=soc_engine.correlate_recent_logs(
+                container_name=first_hit.get("container_name", ""),
+                source_ip=first_hit.get("remote_ip", ""),
+                web_containers=cfg.get("web_containers"),
+            )
+            if not dry_run
+            else {},
+        )
         dispatch_alert(cfg, state, msg, dry_run=dry_run)
         alerts.append(msg)
         for h in fresh_c2:
@@ -1561,7 +1680,22 @@ def check_network_c2(cfg: dict[str, Any], state: dict[str, Any], dry_run: bool) 
         new_ports = [p for p in curr_ports if p not in known_ports and f"port:{p}" not in alerted_net]
         if new_ports:
             owners = get_listening_port_owners(new_ports)
+            o0 = owners.get(new_ports[0], {})
             msg = format_network_c2_alert(cfg["hostname"], [], new_ports, port_owners=owners)
+            msg = _record_storyline_and_decorate(
+                msg,
+                dry_run=dry_run,
+                severity="HIGH",
+                category="C2 OUTBOUND / PORT ASING",
+                title=f"Port Listening Baru: {', '.join(str(p) for p in new_ports[:5])}",
+                mitigation_status="Alert Only",
+                container_name=o0.get("container_name", ""),
+                container_ip=o0.get("container_ip", ""),
+                pid=o0.get("pid", ""),
+                user_name=o0.get("user", ""),
+                cmdline=o0.get("cmdline", ""),
+                reason=f"Port TCP baru terbuka di luar baseline ({o0.get('local', '0.0.0.0')})",
+            )
             dispatch_alert(cfg, state, msg, dry_run=dry_run)
             alerts.append(msg)
             for p in new_ports:
@@ -1683,6 +1817,19 @@ def check_web_attacks(cfg: dict[str, Any], state: dict[str, Any], dry_run: bool)
                 info["samples"],
                 service_ip=c_ip,
                 user_agent=info.get("ua", ""),
+            )
+            msg = _record_storyline_and_decorate(
+                msg,
+                dry_run=dry_run,
+                severity="CRITICAL" if has_critical else "HIGH",
+                category="WEB ATTACK (SQLi / RCE)",
+                title=f"Serangan Web ke {cname} dari {ip} ({info['hits']}x)",
+                mitigation_status="Alert Only (WAF/Nginx Log)",
+                source_ip=ip,
+                container_name=cname,
+                container_ip=c_ip,
+                cmdline=" | ".join(info["samples"][:2]),
+                reason=", ".join(f"{k} ({v}x)" for k, v in info["categories"].items()),
             )
             dispatch_alert(cfg, state, msg, dry_run=dry_run)
             alerts.append(msg)
@@ -1900,6 +2047,20 @@ def check_docker_rogue(cfg: dict[str, Any], state: dict[str, Any], dry_run: bool
             risk_notes=risk_notes,
             details_map=details_map,
         )
+        c0_name, c0_img = added[0]
+        d0 = details_map.get(c0_name, {})
+        msg = _record_storyline_and_decorate(
+            msg,
+            dry_run=dry_run,
+            severity="CRITICAL" if paused_list else "MEDIUM",
+            category="DOCKER ROGUE",
+            title=f"Container Baru: {c0_name} ({c0_img})",
+            mitigation_status=f"AUTO-PAUSED ({', '.join(paused_list)})" if paused_list else "Monitored",
+            container_name=c0_name,
+            container_ip=str(d0.get("ip", "")),
+            cmdline=str(d0.get("cmd", "")),
+            reason="; ".join(risk_notes) if risk_notes else f"Container baru di luar baseline (mode={'--rm' if d0.get('auto_remove') else 'permanen'})",
+        )
         dispatch_alert(cfg, state, msg, dry_run=dry_run)
         alerts.append(msg)
 
@@ -1931,6 +2092,19 @@ def check_docker_rogue(cfg: dict[str, Any], state: dict[str, Any], dry_run: bool
             cfg["hostname"],
             removed_items,
             all_were_ephemeral_or_alerted=all_alerted_or_ephemeral,
+        )
+        it0 = removed_items[0]
+        msg_rm = _record_storyline_and_decorate(
+            msg_rm,
+            dry_run=dry_run,
+            severity="INFO" if all_alerted_or_ephemeral else "MEDIUM",
+            category="DOCKER LIFECYCLE",
+            title=f"Container Terhapus/Berhenti: {it0.get('name', '-')}",
+            mitigation_status="RESOLVED · CONTAINER TERHAPUS" if all_alerted_or_ephemeral else "Container Stopped",
+            container_name=str(it0.get("name", "")),
+            container_ip=str(it0.get("ip", "")),
+            cmdline=str(it0.get("cmd", "")),
+            reason=f"Image {it0.get('image', '-')} berhenti setelah {it0.get('duration', '-')}",
         )
         dispatch_alert(cfg, state, msg_rm, dry_run=dry_run)
         alerts.append(msg_rm)
@@ -2033,6 +2207,19 @@ def check_privesc(cfg: dict[str, Any], state: dict[str, Any], dry_run: bool) -> 
         return []
 
     msg = format_privesc_alert(cfg["hostname"], events)
+    ev0 = events[0]
+    msg = _record_storyline_and_decorate(
+        msg,
+        dry_run=dry_run,
+        severity="CRITICAL",
+        category="PRIVILEGE ESCALATION",
+        title=f"Priv-Esc: {ev0['type']} ({ev0['user']})",
+        mitigation_status="Alert Only",
+        source_ip="" if ev0.get("source_ip", "-") == "-" else ev0["source_ip"],
+        user_name=ev0["user"],
+        cmdline=ev0["cmd"] if ev0["cmd"] != "-" else ev0["raw"],
+        reason=f"{len(events)}x percobaan privilege escalation di auth.log",
+    )
     dispatch_alert(cfg, state, msg, dry_run=dry_run)
     return [msg]
 
@@ -2121,6 +2308,16 @@ def check_persistence(cfg: dict[str, Any], state: dict[str, Any], dry_run: bool)
         return []
 
     msg = format_fim_alert(cfg["hostname"], changes)
+    msg = _record_storyline_and_decorate(
+        msg,
+        dry_run=dry_run,
+        severity="CRITICAL",
+        category="PERSISTENCE / FIM",
+        title=f"Perubahan File Sistem/Persistence ({len(changes)} target)",
+        mitigation_status="Alert Only (FIM)",
+        cmdline=", ".join(changes[:5]),
+        reason="Hash SHA-256 file persistence/sistem berubah dari baseline",
+    )
     dispatch_alert(cfg, state, msg, dry_run=dry_run)
     return [msg]
 

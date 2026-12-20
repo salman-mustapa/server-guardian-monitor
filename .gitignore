@@ -3,6 +3,10 @@
 *.json
 *.log
 quarantine/
+incidents/
+.guardian_canary/
+soc_incidents.db*
+.soc-initial-login
 __pycache__/
 *.pyc
 apply-all-hardening.sh
