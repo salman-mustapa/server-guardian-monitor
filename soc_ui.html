@@ -1,0 +1,1223 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Guardian SOC</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<style>
+:root{
+  --bg:#0d0f13;
+  --panel:#14171f;
+  --panel-elev:#1a1e28;
+  --panel-hover:#202532;
+  --line:#242a38;
+  --line-strong:#31394b;
+  --ink:#eef1f6;
+  --ink-2:#b4bccb;
+  --muted:#7d8699;
+  --blue:#3b82f6;
+  --blue-soft:rgba(59,130,246,.14);
+  --red:#ef4444;
+  --red-soft:rgba(239,68,68,.13);
+  --amber:#f59e0b;
+  --amber-soft:rgba(245,158,11,.13);
+  --green:#10b981;
+  --green-soft:rgba(16,185,129,.13);
+  --sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,"Helvetica Neue",sans-serif;
+  --mono:ui-monospace,SFMono-Regular,"JetBrains Mono",Menlo,Consolas,monospace;
+  --radius:10px;
+}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0;background:var(--bg);color:var(--ink);font-family:var(--sans);font-size:14px;line-height:1.5;-webkit-font-smoothing:antialiased}
+button,input,select{font:inherit;color:inherit}
+a{color:var(--blue);text-decoration:none}
+.hidden{display:none!important}
+.mono{font-family:var(--mono);font-size:12.5px}
+
+/* Focus visibility */
+:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+
+/* Icons */
+.ic{width:16px;height:16px;flex:0 0 16px;stroke:currentColor;fill:none;stroke-width:1.85;stroke-linecap:round;stroke-linejoin:round}
+
+/* Login Screen */
+.login-shell{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px}
+.login-card{width:100%;max-width:380px;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:30px}
+.login-head{display:flex;align-items:center;gap:12px;margin-bottom:22px}
+.login-head img{width:36px;height:36px}
+.login-head h1{margin:0;font-size:18px;font-weight:650;letter-spacing:-.01em}
+.login-head p{margin:2px 0 0;font-size:12.5px;color:var(--muted)}
+.field{margin-bottom:14px}
+.field label{display:block;font-size:12.5px;color:var(--ink-2);margin-bottom:6px;font-weight:500}
+.field input{width:100%;padding:10px 12px;background:var(--bg);border:1px solid var(--line);border-radius:8px;font-size:14px}
+.field input:focus{border-color:var(--blue);outline:none}
+.err-msg{color:#fca5a5;font-size:12.5px;margin-top:10px;min-height:18px}
+
+/* Buttons */
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;padding:8px 13px;border-radius:8px;border:1px solid var(--line-strong);background:var(--panel-elev);color:var(--ink);font-size:13px;font-weight:500;cursor:pointer;transition:background .12s,border-color .12s}
+.btn:hover{background:var(--panel-hover);border-color:#424d63}
+.btn-primary{background:var(--blue);border-color:var(--blue);color:#fff}
+.btn-primary:hover{background:#2563eb;border-color:#2563eb}
+.btn-ok{background:var(--green-soft);border-color:rgba(16,185,129,.4);color:#6ee7b7}
+.btn-ok:hover{background:rgba(16,185,129,.22)}
+.btn-danger{background:var(--red-soft);border-color:rgba(239,68,68,.4);color:#fca5a5}
+.btn-danger:hover{background:rgba(239,68,68,.22)}
+.btn-ghost{background:transparent;border-color:transparent;color:var(--ink-2)}
+.btn-ghost:hover{background:var(--panel-elev);color:var(--ink)}
+.btn-sm{padding:5px 10px;font-size:12.5px}
+.btn-xs{padding:3px 8px;font-size:12px;border-radius:6px}
+
+/* App Shell */
+.app{display:flex;flex-direction:column;min-height:100vh}
+.topbar{height:58px;display:flex;align-items:center;gap:14px;padding:0 18px;background:var(--panel);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:30}
+.brand{display:flex;align-items:center;gap:10px;min-width:214px;font-weight:650;font-size:15px;letter-spacing:-.01em}
+.brand img{width:26px;height:26px}
+.live-tag{display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:#6ee7b7;background:var(--green-soft);padding:2px 8px;border-radius:999px;font-weight:500}
+.live-dot{width:6px;height:6px;border-radius:50%;background:var(--green)}
+
+/* Global Live Search */
+.search-wrap{flex:1;max-width:560px;position:relative;display:flex;align-items:center}
+.search-wrap .s-icon{position:absolute;left:11px;color:var(--muted);pointer-events:none}
+.search-wrap input{width:100%;height:36px;padding:0 74px 0 34px;background:var(--bg);border:1px solid var(--line);border-radius:8px;font-size:13.5px;color:var(--ink)}
+.search-wrap input::placeholder{color:var(--muted)}
+.search-wrap input:focus{border-color:var(--blue);outline:none;background:#0a0c10}
+.search-kbd{position:absolute;right:10px;font-family:var(--mono);font-size:11px;color:var(--muted);border:1px solid var(--line);padding:1px 6px;border-radius:5px;pointer-events:none}
+.search-clear{position:absolute;right:8px;background:var(--panel-elev);border:1px solid var(--line);color:var(--ink-2);border-radius:5px;padding:1px 7px;font-size:12px;cursor:pointer}
+.search-clear:hover{color:var(--ink);border-color:var(--line-strong)}
+
+.top-actions{margin-left:auto;display:flex;align-items:center;gap:8px}
+.host-chip{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--ink-2);padding:5px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg)}
+
+/* Body Grid */
+.body-grid{display:flex;flex:1;min-height:calc(100vh - 58px)}
+
+/* Left Navigation Rail */
+.rail{width:232px;flex:0 0 232px;background:var(--panel);border-right:1px solid var(--line);padding:14px 10px;display:flex;flex-direction:column;justify-content:space-between;gap:16px}
+.nav-list{display:flex;flex-direction:column;gap:3px}
+.nav-item{display:flex;align-items:center;gap:10px;width:100%;padding:9px 11px;border-radius:8px;border:none;background:transparent;color:var(--ink-2);cursor:pointer;font-size:13.5px;font-weight:500;text-align:left}
+.nav-item:hover{background:var(--panel-elev);color:var(--ink)}
+.nav-item.active{background:var(--blue-soft);color:#93c5fd;font-weight:600}
+.nav-count{margin-left:auto;font-family:var(--mono);font-size:11.5px;padding:1px 7px;border-radius:999px;background:var(--bg);color:var(--muted);border:1px solid var(--line)}
+.nav-item.active .nav-count{background:rgba(59,130,246,.22);border-color:rgba(59,130,246,.4);color:#bfdbfe}
+.nav-count.alert{background:var(--red-soft);color:#fca5a5;border-color:rgba(239,68,68,.35)}
+
+.posture-box{border-top:1px solid var(--line);padding-top:14px}
+.posture-title{font-size:12px;font-weight:600;color:var(--muted);margin:0 0 10px 6px}
+.posture-row{display:flex;align-items:center;justify-content:space-between;padding:5px 6px;font-size:12.5px;color:var(--ink-2)}
+.p-dot{width:7px;height:7px;border-radius:50%;flex:0 0 7px}
+.p-dot.on{background:var(--green)}
+.p-dot.warn{background:var(--amber)}
+.p-dot.off{background:var(--muted)}
+
+/* Main Workspace */
+.main{flex:1;min-width:0;padding:20px 24px 36px;max-width:1280px}
+.page-head{display:flex;flex-wrap:wrap;align-items:flex-end;justify-content:space-between;gap:12px;margin-bottom:16px}
+.page-head h2{margin:0;font-size:20px;font-weight:650;letter-spacing:-.015em}
+.page-head p{margin:3px 0 0;font-size:13px;color:var(--muted)}
+
+/* Compact Metric Strip */
+.metrics{display:grid;grid-template-columns:repeat(4,1fr);background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);margin-bottom:18px;overflow:hidden}
+.metric{padding:14px 16px;border-right:1px solid var(--line)}
+.metric:last-child{border-right:none}
+.metric .m-lbl{font-size:12px;color:var(--muted)}
+.metric .m-val{font-size:22px;font-weight:650;font-family:var(--mono);margin-top:4px;letter-spacing:-.02em}
+.metric .m-sub{font-size:12px;color:var(--ink-2);margin-top:2px}
+
+/* Filter Row */
+.filter-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:14px}
+.seg{display:inline-flex;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:2px}
+.seg button{border:none;background:transparent;color:var(--ink-2);padding:5px 11px;border-radius:6px;font-size:12.5px;font-weight:500;cursor:pointer}
+.seg button:hover{color:var(--ink)}
+.seg button.active{background:var(--panel-hover);color:var(--ink);font-weight:600}
+.select-clean{height:32px;padding:0 10px;background:var(--panel);border:1px solid var(--line);border-radius:8px;font-size:12.5px;color:var(--ink)}
+.toggle-lbl{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--ink-2);cursor:pointer;padding:0 4px}
+.result-meta{margin-left:auto;font-size:12.5px;color:var(--muted)}
+
+/* Incident List (Clean Scannable Rows) */
+.list-card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);overflow:hidden}
+.inc-row{display:grid;grid-template-columns:minmax(0,1.8fr) minmax(150px,1fr) minmax(150px,1fr) 128px;gap:12px;align-items:center;padding:13px 16px;border-bottom:1px solid var(--line);border-left:3px solid transparent;cursor:pointer;transition:background .1s}
+.inc-row:last-child{border-bottom:none}
+.inc-row:hover{background:var(--panel-elev)}
+.inc-row.selected{background:var(--blue-soft);border-left-color:var(--blue)}
+.inc-row.sev-CRITICAL{border-left-color:var(--red)}
+.inc-row.sev-HIGH{border-left-color:var(--amber)}
+.inc-row.sev-MEDIUM{border-left-color:#eab308}
+.inc-row.sev-INFO{border-left-color:var(--green)}
+.inc-row.selected{border-left-color:var(--blue)}
+
+.inc-title{font-weight:600;font-size:13.5px;color:var(--ink);display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.inc-sub{font-size:12px;color:var(--muted);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.inc-col{min-width:0}
+.inc-col .primary{font-size:12.5px;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.inc-col .secondary{font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
+.inc-time{text-align:right;font-size:12px;color:var(--muted);font-family:var(--mono)}
+
+/* Badges */
+.pill{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;font-size:11.5px;font-weight:600;white-space:nowrap}
+.pill-CRITICAL{background:var(--red-soft);color:#fca5a5}
+.pill-HIGH{background:var(--amber-soft);color:#fcd34d}
+.pill-MEDIUM{background:rgba(234,179,8,.14);color:#fde047}
+.pill-INFO,.pill-OK{background:var(--green-soft);color:#6ee7b7}
+.pill-SIM{background:var(--blue-soft);color:#93c5fd}
+.pill-NEUTRAL{background:var(--panel-elev);color:var(--ink-2);border:1px solid var(--line)}
+
+/* Simple Data Tables (Containers / Quarantine / Audit) */
+.tbl-wrap{overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{padding:11px 14px;text-align:left;border-bottom:1px solid var(--line);vertical-align:middle}
+th{font-size:12px;font-weight:600;color:var(--muted);background:rgba(255,255,255,.015)}
+tr:last-child td{border-bottom:none}
+tbody tr:hover{background:var(--panel-elev)}
+
+/* Section Panels */
+.surface{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:18px;margin-bottom:16px}
+.surface h3{margin:0 0 6px;font-size:15px;font-weight:600}
+.surface .desc{margin:0 0 14px;font-size:13px;color:var(--muted)}
+.two-col{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.sim-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px}
+.sim-card{background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:15px;display:flex;flex-direction:column;justify-content:space-between;gap:12px}
+.sim-card h4{margin:0 0 4px;font-size:14px;font-weight:600}
+.sim-card p{margin:0;font-size:12.5px;color:var(--muted)}
+
+pre.logbox{margin:12px 0 0;padding:12px;background:#090b0f;border:1px solid var(--line);border-radius:8px;font-family:var(--mono);font-size:12px;color:#cfd7e6;overflow-x:auto;white-space:pre-wrap;word-break:break-word;max-height:300px}
+
+/* Slide-Over Detail Inspector Sidebar */
+.backdrop{position:fixed;inset:0;background:rgba(4,6,10,.6);z-index:40;opacity:0;pointer-events:none;transition:opacity .18s ease}
+.backdrop.open{opacity:1;pointer-events:auto}
+.drawer{position:fixed;top:0;right:0;bottom:0;width:min(600px,100vw);background:var(--panel);border-left:1px solid var(--line-strong);z-index:50;display:flex;flex-direction:column;transform:translateX(100%);transition:transform .22s cubic-bezier(.16,1,.3,1);box-shadow:-18px 0 48px rgba(0,0,0,.55)}
+.drawer.open{transform:translateX(0)}
+
+.drawer-head{padding:18px 20px 14px;border-bottom:1px solid var(--line);background:var(--panel)}
+.drawer-top{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
+.drawer-title{margin:0;font-size:16px;font-weight:650;line-height:1.35}
+.drawer-summary{margin:8px 0 0;font-size:12.5px;color:var(--ink-2);background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:9px 11px}
+
+.drawer-tabs{display:flex;gap:4px;padding:10px 20px 0;border-bottom:1px solid var(--line);background:var(--panel);overflow-x:auto}
+.dtab{padding:8px 12px 10px;border:none;border-bottom:2px solid transparent;background:transparent;color:var(--muted);font-size:13px;font-weight:500;cursor:pointer;white-space:nowrap}
+.dtab:hover{color:var(--ink)}
+.dtab.active{color:var(--ink);border-bottom-color:var(--blue);font-weight:600}
+
+.drawer-body{flex:1;overflow-y:auto;padding:18px 20px 28px}
+
+/* Inside Inspector Tabs */
+.sec-lbl{font-size:12.5px;font-weight:600;color:var(--ink-2);margin:0 0 10px}
+.kv-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin-bottom:18px}
+.kv-item{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px 12px;min-width:0}
+.kv-item .k{font-size:11.5px;color:var(--muted);margin-bottom:3px}
+.kv-item .v{font-size:13px;color:var(--ink);word-break:break-word}
+.kv-item.full{grid-column:1 / -1}
+
+/* Visual Kill-Chain Timeline */
+.killchain{position:relative;margin-left:10px;padding-left:18px;border-left:2px solid var(--line-strong)}
+.kc-step{position:relative;padding-bottom:14px}
+.kc-step:last-child{padding-bottom:0}
+.kc-num{position:absolute;left:-28px;top:0;width:19px;height:19px;border-radius:50%;background:var(--panel-elev);border:1.5px solid var(--blue);color:#93c5fd;font-family:var(--mono);font-size:10.5px;font-weight:700;display:flex;align-items:center;justify-content:center}
+.kc-stage{font-size:12px;font-weight:600;color:#93c5fd}
+.kc-detail{font-size:13px;color:var(--ink);margin-top:2px;word-break:break-word}
+
+/* Visual Process Tree */
+.ptree{display:flex;flex-direction:column;gap:8px;margin-bottom:18px}
+.pnode{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px 12px;position:relative}
+.pnode.target{border-color:rgba(239,68,68,.55);background:rgba(239,68,68,.06)}
+.pnode-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;flex-wrap:wrap}
+.pnode-cmd{font-family:var(--mono);font-size:12px;color:var(--ink-2);word-break:break-all;background:#090b0f;padding:6px 8px;border-radius:6px;border:1px solid var(--line)}
+
+/* Log Group */
+.log-group{margin-bottom:14px}
+.log-group-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;font-size:12.5px;font-weight:600;color:var(--ink-2)}
+
+/* Action Stack */
+.action-block{background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:14px;margin-bottom:12px}
+.action-block h4{margin:0 0 4px;font-size:13.5px;font-weight:600}
+.action-block p{margin:0 0 12px;font-size:12.5px;color:var(--muted)}
+.action-row{display:flex;flex-wrap:wrap;gap:8px}
+
+.empty-state{padding:36px 20px;text-align:center;color:var(--muted)}
+.empty-state strong{display:block;color:var(--ink);margin-bottom:4px;font-size:14px}
+
+.toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:var(--panel-elev);border:1px solid var(--line-strong);color:var(--ink);padding:9px 16px;border-radius:10px;font-size:13px;z-index:80;box-shadow:0 12px 32px rgba(0,0,0,.55)}
+
+/* Responsive */
+@media(max-width:960px){
+  .brand{min-width:auto}
+  .host-chip{display:none}
+  .body-grid{flex-direction:column}
+  .rail{width:100%;flex:none;border-right:none;border-bottom:1px solid var(--line);padding:10px 12px;gap:10px}
+  .nav-list{flex-direction:row;overflow-x:auto;gap:4px}
+  .nav-item{width:auto;white-space:nowrap;padding:7px 11px;font-size:13px}
+  .posture-box{display:none}
+  .main{padding:14px}
+  .metrics{grid-template-columns:repeat(2,1fr)}
+  .metric:nth-child(2){border-right:none}
+  .metric:nth-child(1),.metric:nth-child(2){border-bottom:1px solid var(--line)}
+  .inc-row{grid-template-columns:1fr;gap:6px}
+  .inc-time{text-align:left}
+  .two-col,.kv-grid{grid-template-columns:1fr}
+}
+@media(prefers-reduced-motion:reduce){
+  .drawer,.backdrop{transition:none}
+}
+</style>
+</head>
+<body>
+
+<!-- LOGIN VIEW -->
+<div id="loginView" class="login-shell hidden">
+  <div class="login-card">
+    <div class="login-head">
+      <img src="/favicon.svg" alt="Guardian SOC">
+      <div>
+        <h1>Guardian SOC</h1>
+        <p>Konsol investigasi &amp; proteksi real-time server</p>
+      </div>
+    </div>
+    <form id="loginForm">
+      <div class="field">
+        <label for="lu">Username</label>
+        <input id="lu" autocomplete="username" value="salman" required>
+      </div>
+      <div class="field">
+        <label for="lp">Password</label>
+        <input id="lp" type="password" autocomplete="current-password" required>
+      </div>
+      <button class="btn btn-primary" style="width:100%;height:40px" type="submit">Masuk ke konsol</button>
+      <div id="loginErr" class="err-msg"></div>
+    </form>
+  </div>
+</div>
+
+<!-- MAIN APP -->
+<div id="appView" class="app hidden">
+  <header class="topbar">
+    <div class="brand">
+      <img src="/favicon.svg" alt="">
+      <span>Guardian SOC</span>
+      <span class="live-tag"><span class="live-dot"></span>Aktif</span>
+    </div>
+
+    <div class="search-wrap">
+      <svg class="ic s-icon" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+      <input id="globalSearch" type="search" placeholder="Live search: Case ID, IP, container, proses, SHA-256..." autocomplete="off">
+      <span id="searchKbd" class="search-kbd">/</span>
+      <button id="searchClear" class="search-clear hidden" type="button" title="Bersihkan pencarian">×</button>
+    </div>
+
+    <div class="top-actions">
+      <span class="host-chip" title="Jaringan Host, Tailscale, dan SSH dilindungi dari lockdown otomatis">
+        <span class="p-dot on"></span>Host anti-lockout
+      </span>
+      <button class="btn btn-sm" type="button" onclick="refreshAll()" title="Muat ulang data">
+        <svg class="ic" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 3v6h-6"/></svg>
+        Segarkan
+      </button>
+      <button class="btn btn-sm btn-ghost" type="button" onclick="logout()">Keluar</button>
+    </div>
+  </header>
+
+  <div class="body-grid">
+    <aside class="rail">
+      <nav class="nav-list">
+        <button class="nav-item active" data-sec="incidents">
+          <svg class="ic" viewBox="0 0 24 24"><path d="M12 2L4 5v6c0 5.5 3.4 10.6 8 12 4.6-1.4 8-6.5 8-12V5l-8-3z"/></svg>
+          Riwayat insiden
+          <span id="cntInc" class="nav-count">0</span>
+        </button>
+        <button class="nav-item" data-sec="containers">
+          <svg class="ic" viewBox="0 0 24 24"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
+          Container &amp; isolasi
+          <span id="cntCont" class="nav-count">0</span>
+        </button>
+        <button class="nav-item" data-sec="quarantine">
+          <svg class="ic" viewBox="0 0 24 24"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+          Ruang karantina
+          <span id="cntQuar" class="nav-count">0</span>
+        </button>
+        <button class="nav-item" data-sec="intel">
+          <svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>
+          Threat intel
+          <span id="cntIoc" class="nav-count">0</span>
+        </button>
+        <button class="nav-item" data-sec="simulate">
+          <svg class="ic" viewBox="0 0 24 24"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+          Lab simulasi
+        </button>
+        <button class="nav-item" data-sec="audit">
+          <svg class="ic" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/></svg>
+          Log aktivitas
+        </button>
+      </nav>
+
+      <div class="posture-box">
+        <div class="posture-title">Status proteksi</div>
+        <div id="railPosture"></div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <!-- SECTION 1: INCIDENTS -->
+      <section id="sec-incidents">
+        <div class="page-head">
+          <div>
+            <h2>Riwayat insiden &amp; investigasi</h2>
+            <p>Klik baris mana saja untuk membuka detail storyline, pohon proses, dan bukti RAM di sidebar kanan.</p>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center">
+            <label class="toggle-lbl"><input type="checkbox" id="showSim" checked onchange="renderIncidents()"> Tampilkan simulasi</label>
+            <button class="btn btn-sm" type="button" onclick="clearSimulations()">Hapus simulasi</button>
+          </div>
+        </div>
+
+        <div id="metricStrip" class="metrics"></div>
+
+        <div class="filter-row">
+          <div class="seg" id="sevSeg">
+            <button type="button" class="active" data-sev="">Semua</button>
+            <button type="button" data-sev="CRITICAL">Kritis</button>
+            <button type="button" data-sev="HIGH">Tinggi</button>
+            <button type="button" data-sev="MEDIUM">Sedang</button>
+            <button type="button" data-sev="INFO">Info</button>
+          </div>
+          <select id="catFilter" class="select-clean" onchange="renderIncidents()">
+            <option value="">Semua kategori</option>
+            <option value="RANSOMWARE">Ransomware canary</option>
+            <option value="LATERAL">Lateral movement</option>
+            <option value="REVERSE SHELL">Reverse shell &amp; RCE</option>
+            <option value="C2 OUTBOUND">Koneksi C2 &amp; port</option>
+            <option value="WEBSHELL">Webshell &amp; backdoor</option>
+            <option value="WEB ATTACK">Serangan web</option>
+            <option value="DOCKER">Container Docker</option>
+            <option value="PRIVILEGE">Privilege escalation</option>
+            <option value="PERSISTENCE">Integritas file (FIM)</option>
+          </select>
+          <span id="incMeta" class="result-meta"></span>
+        </div>
+
+        <div id="incList" class="list-card"></div>
+      </section>
+
+      <!-- SECTION 2: CONTAINERS -->
+      <section id="sec-containers" class="hidden">
+        <div class="page-head">
+          <div>
+            <h2>Container &amp; isolasi aman</h2>
+            <p>Hanya container terdampak yang dibekukan. Jaringan host, Tailscale, dan SSH tidak pernah diblokir.</p>
+          </div>
+          <span id="contMeta" class="result-meta"></span>
+        </div>
+        <div class="list-card tbl-wrap">
+          <table>
+            <thead><tr><th>Nama container</th><th>Image</th><th>Status</th><th style="text-align:right">Tindakan</th></tr></thead>
+            <tbody id="contBody"></tbody>
+          </table>
+        </div>
+        <div id="contLogsWrap" class="surface hidden" style="margin-top:16px">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <h3 id="contLogsTitle" style="margin:0">Log container</h3>
+            <button class="btn btn-xs" onclick="document.getElementById('contLogsWrap').classList.add('hidden')">Tutup</button>
+          </div>
+          <pre id="contLogsBox" class="logbox"></pre>
+        </div>
+      </section>
+
+      <!-- SECTION 3: QUARANTINE -->
+      <section id="sec-quarantine" class="hidden">
+        <div class="page-head">
+          <div>
+            <h2>Ruang karantina file</h2>
+            <p>File mencurigakan dilumpuhkan dengan izin 000 agar tidak bisa dieksekusi, namun tetap aman diaudit.</p>
+          </div>
+          <span id="quarMeta" class="result-meta"></span>
+        </div>
+        <div class="list-card tbl-wrap">
+          <table>
+            <thead><tr><th>Waktu</th><th>Lokasi asal</th><th>Indikasi &amp; SHA-256</th><th style="text-align:right">Tindakan</th></tr></thead>
+            <tbody id="quarBody"></tbody>
+          </table>
+        </div>
+        <div id="quarPrevWrap" class="surface hidden" style="margin-top:16px">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <h3 id="quarPrevTitle" style="margin:0">Pratinjau aman (read-only)</h3>
+            <button class="btn btn-xs" onclick="document.getElementById('quarPrevWrap').classList.add('hidden')">Tutup</button>
+          </div>
+          <pre id="quarPreviewBox" class="logbox"></pre>
+        </div>
+      </section>
+
+      <!-- SECTION 4: THREAT INTEL -->
+      <section id="sec-intel" class="hidden">
+        <div class="page-head">
+          <div>
+            <h2>Threat intelligence &amp; pengecekan IP</h2>
+            <p>Cocokkan IP atau hash SHA-256 dengan feed lokal Abuse.ch Feodo, Spamhaus DROP, URLhaus, serta GeoIP/ISP.</p>
+          </div>
+          <button class="btn btn-primary btn-sm" type="button" onclick="syncFeeds()">Sinkronkan feed sekarang</button>
+        </div>
+        <div class="surface">
+          <h3>Periksa indikator (IP / SHA-256)</h3>
+          <p class="desc">Hasil lokasi negara, ISP/ASN, reverse DNS, dan status reputasi ditampilkan seketika.</p>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <input id="lookupInput" class="select-clean" style="flex:1;min-width:240px;height:38px;font-family:var(--mono)" placeholder="Contoh: 84.200.89.62 atau 20.205.243.168" onkeydown="if(event.key==='Enter')runLookup()">
+            <button class="btn btn-primary" type="button" onclick="runLookup()">Periksa</button>
+          </div>
+          <div id="lookupOut" style="margin-top:14px"></div>
+        </div>
+      </section>
+
+      <!-- SECTION 5: SIMULATION LAB -->
+      <section id="sec-simulate" class="hidden">
+        <div class="page-head">
+          <div>
+            <h2>Lab simulasi terkendali</h2>
+            <p>Uji alur investigasi Storyline di web dan notifikasi Telegram tanpa mengganggu layanan aktif.</p>
+          </div>
+          <label class="toggle-lbl"><input type="checkbox" id="simTg" checked> Kirim juga ringkasan ke Telegram</label>
+        </div>
+        <div class="sim-grid">
+          <div class="sim-card">
+            <div>
+              <h4>Reverse shell &amp; C2 outbound</h4>
+              <p>Mensimulasikan proses web yang melahirkan shell terhubung ke IP C2 lengkap dengan pohon proses dan log Nginx.</p>
+            </div>
+            <button class="btn btn-primary btn-sm" type="button" onclick="runSim('rce')">Jalankan simulasi RCE</button>
+          </div>
+          <div class="sim-card">
+            <div>
+              <h4>Jebakan anti-ransomware canary</h4>
+              <p>Mensimulasikan modifikasi file umpan yang memicu pembekuan RAM (SIGSTOP), penyelamatan binary, dan pause 1 container.</p>
+            </div>
+            <button class="btn btn-primary btn-sm" type="button" onclick="runSim('ransomware')">Jalankan simulasi ransomware</button>
+          </div>
+          <div class="sim-card">
+            <div>
+              <h4>Lateral movement &amp; port scan</h4>
+              <p>Mensimulasikan container web yang memindai port internal Mikrotik, Postgres, MariaDB, dan Redis.</p>
+            </div>
+            <button class="btn btn-primary btn-sm" type="button" onclick="runSim('lateral')">Jalankan simulasi lateral</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 6: AUDIT LOG -->
+      <section id="sec-audit" class="hidden">
+        <div class="page-head">
+          <div>
+            <h2>Log aktivitas konsol</h2>
+            <p>Catatan riwayat login, sinkronisasi threat intel, dan tindakan penanganan dari web ini.</p>
+          </div>
+          <span id="auditMeta" class="result-meta"></span>
+        </div>
+        <div class="list-card tbl-wrap">
+          <table>
+            <thead><tr><th>Waktu</th><th>Pengguna</th><th>Aksi</th><th>Target</th><th>Keterangan</th></tr></thead>
+            <tbody id="auditBody"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+  </div>
+</div>
+
+<!-- SLIDE-OVER DETAIL INSPECTOR SIDEBAR -->
+<div id="drawerBackdrop" class="backdrop" onclick="closeCase()"></div>
+<aside id="caseDrawer" class="drawer" aria-label="Detail investigasi insiden">
+  <div class="drawer-head">
+    <div class="drawer-top">
+      <div id="dBadges" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap"></div>
+      <button class="btn btn-xs btn-ghost" type="button" onclick="closeCase()" title="Tutup (Esc)">
+        <svg class="ic" viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <h3 id="dTitle" class="drawer-title">Memuat detail...</h3>
+    <div id="dSummary" class="drawer-summary"></div>
+  </div>
+
+  <div class="drawer-tabs" id="drawerTabs">
+    <button type="button" class="dtab active" data-dtab="storyline">Storyline</button>
+    <button type="button" class="dtab" data-dtab="procram">Proses &amp; RAM</button>
+    <button type="button" class="dtab" data-dtab="logs">Log korelasi</button>
+    <button type="button" class="dtab" data-dtab="actions">Tindakan</button>
+  </div>
+
+  <div class="drawer-body" id="drawerBody"></div>
+</aside>
+
+<div id="toast" class="toast hidden"></div>
+
+<script>
+const STATE = {
+  csrf: "",
+  activeSec: "incidents",
+  sevFilter: "",
+  query: "",
+  incidents: [],
+  containers: [],
+  quarantined: [],
+  auditEvents: [],
+  stats: {},
+  daemon: {},
+  currentCase: null,
+  activeDrawerTab: "storyline",
+  logFilter: "",
+};
+
+function esc(s){
+  return String(s ?? "").replace(/[&<>"']/g, m => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[m]));
+}
+
+function sevLabel(s){
+  return ({CRITICAL:"Kritis",HIGH:"Tinggi",MEDIUM:"Sedang",INFO:"Info"}[s] || s);
+}
+
+function stageLabel(st){
+  return ({
+    ORIGIN:"Asal serangan",
+    SCOPE:"Ruang lingkup",
+    EXECUTION:"Eksekusi perintah",
+    NETWORK:"Aktivitas jaringan",
+    DETECTION:"Analisis deteksi",
+    MITIGATION:"Tindakan mitigasi",
+  }[st] || st);
+}
+
+let toastTimer = null;
+function toast(msg){
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.classList.remove("hidden");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.add("hidden"), 3200);
+}
+
+async function copyText(txt, label="Tersalin"){
+  try{
+    await navigator.clipboard.writeText(txt);
+    toast(label);
+  }catch(e){
+    const ta = document.createElement("textarea");
+    ta.value = txt; document.body.appendChild(ta); ta.select();
+    document.execCommand("copy"); ta.remove();
+    toast(label);
+  }
+}
+
+async function api(url, opts={}){
+  const headers = Object.assign({"Content-Type":"application/json"}, opts.headers || {});
+  if(opts.method && opts.method !== "GET") headers["X-CSRF-Token"] = STATE.csrf;
+  const r = await fetch(url, Object.assign({}, opts, {headers}));
+  if(r.status === 401){ showLogin(); throw new Error("Sesi berakhir"); }
+  const d = await r.json();
+  if(!r.ok) throw new Error(d.error || ("HTTP " + r.status));
+  return d;
+}
+
+function showLogin(){
+  document.getElementById("appView").classList.add("hidden");
+  document.getElementById("loginView").classList.remove("hidden");
+  setTimeout(() => document.getElementById("lp").focus(), 50);
+}
+function showApp(){
+  document.getElementById("loginView").classList.add("hidden");
+  document.getElementById("appView").classList.remove("hidden");
+}
+
+document.getElementById("loginForm").addEventListener("submit", async e => {
+  e.preventDefault();
+  document.getElementById("loginErr").textContent = "";
+  try{
+    const r = await fetch("/api/login", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({
+        username: document.getElementById("lu").value,
+        password: document.getElementById("lp").value
+      })
+    });
+    const d = await r.json();
+    if(!r.ok){ document.getElementById("loginErr").textContent = d.error || "Gagal masuk"; return; }
+    STATE.csrf = d.csrf;
+    document.getElementById("lp").value = "";
+    showApp();
+    await refreshAll();
+    checkHashCase();
+  }catch(err){
+    document.getElementById("loginErr").textContent = err.message;
+  }
+});
+
+async function logout(){
+  try{ await api("/api/logout", {method:"POST", body:"{}"}); }catch(e){}
+  closeCase();
+  showLogin();
+}
+
+// Left Rail Navigation
+document.querySelectorAll(".nav-item").forEach(btn => {
+  btn.addEventListener("click", () => switchSection(btn.dataset.sec));
+});
+
+function switchSection(sec){
+  STATE.activeSec = sec;
+  document.querySelectorAll(".nav-item").forEach(b => b.classList.toggle("active", b.dataset.sec === sec));
+  ["incidents","containers","quarantine","intel","simulate","audit"].forEach(id => {
+    document.getElementById("sec-" + id).classList.toggle("hidden", id !== sec);
+  });
+  if(sec === "containers" || sec === "quarantine") loadContainment();
+  if(sec === "audit") loadAudit();
+  applyLiveSearch();
+}
+
+// Severity Segmented Control
+document.querySelectorAll("#sevSeg button").forEach(btn => {
+  btn.addEventListener("click", () => {
+    STATE.sevFilter = btn.dataset.sev;
+    document.querySelectorAll("#sevSeg button").forEach(b => b.classList.toggle("active", b === btn));
+    renderIncidents();
+  });
+});
+
+// Global Instant Live Search (0ms client filter across active section + keyboard / shortcut)
+const gSearch = document.getElementById("globalSearch");
+const sKbd = document.getElementById("searchKbd");
+const sClear = document.getElementById("searchClear");
+
+function syncSearchChrome(){
+  const hasVal = gSearch.value.length > 0;
+  sKbd.classList.toggle("hidden", hasVal);
+  sClear.classList.toggle("hidden", !hasVal);
+}
+
+gSearch.addEventListener("input", () => {
+  STATE.query = gSearch.value.trim().toLowerCase();
+  syncSearchChrome();
+  applyLiveSearch();
+});
+
+sClear.addEventListener("click", () => {
+  gSearch.value = "";
+  STATE.query = "";
+  syncSearchChrome();
+  applyLiveSearch();
+  gSearch.focus();
+});
+
+window.addEventListener("keydown", e => {
+  if(e.key === "/" && document.activeElement.tagName !== "INPUT" && document.activeElement.tagName !== "TEXTAREA"){
+    e.preventDefault();
+    gSearch.focus();
+    gSearch.select();
+  }else if(e.key === "Escape"){
+    if(document.getElementById("caseDrawer").classList.contains("open")){
+      closeCase();
+    }else if(STATE.query){
+      gSearch.value = "";
+      STATE.query = "";
+      syncSearchChrome();
+      applyLiveSearch();
+    }
+  }
+});
+
+function applyLiveSearch(){
+  if(STATE.activeSec === "incidents") renderIncidents();
+  else if(STATE.activeSec === "containers") renderContainers();
+  else if(STATE.activeSec === "quarantine") renderQuarantine();
+  else if(STATE.activeSec === "audit") renderAudit();
+}
+
+async function refreshAll(){
+  const [ov, inc] = await Promise.all([
+    api("/api/overview"),
+    api("/api/incidents?sim=1")
+  ]);
+  STATE.csrf = ov.csrf || STATE.csrf;
+  STATE.stats = ov.stats || {};
+  STATE.daemon = ov.daemon || {};
+  STATE.incidents = inc.incidents || [];
+
+  renderRailPosture(ov);
+  renderMetrics(ov);
+  renderIncidents();
+
+  if(STATE.activeSec === "containers" || STATE.activeSec === "quarantine") await loadContainment();
+  if(STATE.activeSec === "audit") await loadAudit();
+}
+
+function renderRailPosture(ov){
+  const s = ov.stats || {};
+  const d = ov.daemon || {};
+  const incCnt = document.getElementById("cntInc");
+  incCnt.textContent = s.unresolved > 0 ? s.unresolved : s.total_real;
+  incCnt.classList.toggle("alert", s.unresolved > 0);
+  document.getElementById("cntCont").textContent = ov.paused_count > 0 ? `${ov.paused_count} paused` : "OK";
+  document.getElementById("cntCont").classList.toggle("alert", ov.paused_count > 0);
+  document.getElementById("cntQuar").textContent = ov.quarantine_count;
+  document.getElementById("cntIoc").textContent = s.threat_intel_iocs || 0;
+
+  const rows = [
+    ["Kernel inotify", d.inotify_active ? "on" : "off"],
+    [`Canary (${(d.canary_dirs||[]).length} folder)`, (d.canary_dirs||[]).length > 0 ? "on" : "off"],
+    ["Threat intel feed", (s.threat_intel_iocs||0) > 0 ? "on" : "warn"],
+    ["Kernel auditd", d.auditd_active ? "on" : "warn"],
+    ["Host anti-lockout", "on"],
+  ];
+  document.getElementById("railPosture").innerHTML = rows.map(([lbl, st]) =>
+    `<div class="posture-row"><span>${esc(lbl)}</span><span class="p-dot ${st}" title="${st==='on'?'Aktif':st==='warn'?'Siap diaktifkan':'Nonaktif'}"></span></div>`
+  ).join("");
+}
+
+function renderMetrics(ov){
+  const s = ov.stats || {};
+  const items = [
+    ["Insiden nyata", s.total_real ?? 0, `Simulasi tersimpan: ${s.total_simulated ?? 0}`],
+    ["Otomatis ditahan", s.auto_mitigated ?? 0, "Kill, pause, atau karantina"],
+    ["Perlu tinjauan", s.unresolved ?? 0, `Kritis: ${s.critical ?? 0} · Tinggi: ${s.high ?? 0}`],
+    ["Threat intel aktif", s.threat_intel_iocs ?? 0, `Diperbarui: ${s.threat_intel_updated || "-"}`],
+  ];
+  document.getElementById("metricStrip").innerHTML = items.map(([l,v,sub]) =>
+    `<div class="metric"><div class="m-lbl">${esc(l)}</div><div class="m-val">${esc(v)}</div><div class="m-sub">${esc(sub)}</div></div>`
+  ).join("");
+}
+
+function renderIncidents(){
+  const showSim = document.getElementById("showSim").checked;
+  const cat = document.getElementById("catFilter").value.toUpperCase();
+  const q = STATE.query;
+  const sev = STATE.sevFilter;
+
+  const filtered = STATE.incidents.filter(r => {
+    if(!showSim && r.is_simulated) return false;
+    if(sev && r.severity !== sev) return false;
+    if(cat && !String(r.category || "").toUpperCase().includes(cat)) return false;
+    if(q){
+      const geo = r.source_geo || {};
+      const hay = [
+        r.case_id, r.title, r.category, r.mitre_id, r.mitre_name,
+        r.source_ip, r.dest_ip, r.container_name, r.container_ip,
+        r.user_name, r.cmdline, r.mitigation_status,
+        geo.country, geo.city, geo.isp
+      ].join(" ").toLowerCase();
+      if(!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  document.getElementById("incMeta").textContent = `Menampilkan ${filtered.length} dari ${STATE.incidents.length} catatan`;
+  const box = document.getElementById("incList");
+  if(!filtered.length){
+    box.innerHTML = `<div class="empty-state"><strong>Tidak ada insiden yang cocok</strong>Coba ubah filter atau kata kunci pencarian. Jika daftar kosong, server Anda dalam kondisi bersih.</div>`;
+    return;
+  }
+
+  const selId = STATE.currentCase ? STATE.currentCase.case_id : "";
+  box.innerHTML = filtered.map(r => {
+    const geo = r.source_geo || {};
+    const ipTxt = r.dest_ip || r.source_ip || "Internal";
+    const loc = (geo.country_code && geo.country_code !== "??" && geo.country_code !== "LOCAL") ? ` (${geo.country_code})` : "";
+    const shortTime = String(r.created_at || "").replace(" WITA", "").slice(5, 16);
+    const isSel = r.case_id === selId;
+    return `<div class="inc-row sev-${esc(r.severity)} ${isSel?'selected':''}" onclick="openCase('${esc(r.case_id)}')">
+      <div class="inc-col">
+        <div class="inc-title">
+          <span class="pill pill-${esc(r.severity)}">${esc(sevLabel(r.severity))}</span>
+          ${r.is_simulated ? `<span class="pill pill-SIM">Simulasi</span>` : ""}
+          ${r.resolved ? `<span class="pill pill-OK">Selesai</span>` : ""}
+          <span>${esc(r.title.replace(/^\[SIMULASI\]\s*/i, ""))}</span>
+        </div>
+        <div class="inc-sub mono">${esc(r.case_id)} · ${esc(r.mitre_id || "-")} · ${esc(r.cmdline || r.category)}</div>
+      </div>
+      <div class="inc-col">
+        <div class="primary mono">${esc(ipTxt + loc)}</div>
+        <div class="secondary">${esc(r.container_name ? "Container: " + r.container_name : "Host OS")}</div>
+      </div>
+      <div class="inc-col">
+        <div class="primary">${esc(r.mitigation_status || "-")}</div>
+        <div class="secondary">${esc(r.category)}</div>
+      </div>
+      <div class="inc-time">${esc(shortTime)}</div>
+    </div>`;
+  }).join("");
+}
+
+// ============================================================================
+// Slide-Over Tabbed Inspector Drawer
+// ============================================================================
+
+document.querySelectorAll("#drawerTabs .dtab").forEach(btn => {
+  btn.addEventListener("click", () => {
+    STATE.activeDrawerTab = btn.dataset.dtab;
+    document.querySelectorAll("#drawerTabs .dtab").forEach(b => b.classList.toggle("active", b === btn));
+    renderDrawerBody();
+  });
+});
+
+async function openCase(caseId){
+  history.replaceState(null, "", "#case/" + encodeURIComponent(caseId));
+  document.getElementById("drawerBackdrop").classList.add("open");
+  document.getElementById("caseDrawer").classList.add("open");
+  document.getElementById("drawerBody").innerHTML = `<div class="empty-state">Memuat rincian investigasi...</div>`;
+
+  try{
+    const d = await api("/api/incidents/" + encodeURIComponent(caseId));
+    STATE.currentCase = d.incident;
+    STATE.logFilter = "";
+    renderIncidents();
+    renderDrawerHeader();
+    renderDrawerBody();
+  }catch(err){
+    document.getElementById("drawerBody").innerHTML = `<div class="empty-state"><strong>Gagal memuat case</strong>${esc(err.message)}</div>`;
+  }
+}
+
+function closeCase(){
+  document.getElementById("drawerBackdrop").classList.remove("open");
+  document.getElementById("caseDrawer").classList.remove("open");
+  STATE.currentCase = null;
+  history.replaceState(null, "", "/");
+  renderIncidents();
+}
+
+function renderDrawerHeader(){
+  const r = STATE.currentCase;
+  if(!r) return;
+  const sl = r.storyline || {};
+  document.getElementById("dBadges").innerHTML = `
+    <span class="pill pill-${esc(r.severity)}">${esc(sevLabel(r.severity))}</span>
+    <button type="button" class="pill pill-NEUTRAL mono" style="cursor:pointer" onclick="copyText('${esc(r.case_id)}','Case ID tersalin')" title="Klik untuk salin Case ID">${esc(r.case_id)}</button>
+    ${r.is_simulated ? `<span class="pill pill-SIM">Simulasi</span>` : ""}
+    ${r.resolved ? `<span class="pill pill-OK">Selesai</span>` : `<span class="pill pill-HIGH">Perlu tinjauan</span>`}
+  `;
+  document.getElementById("dTitle").textContent = r.title.replace(/^\[SIMULASI\]\s*/i, "");
+  document.getElementById("dSummary").textContent = sl.reason || r.mitigation_status || "Detail insiden tercatat di Guardian SOC.";
+}
+
+function renderDrawerBody(){
+  const r = STATE.currentCase;
+  if(!r) return;
+  const body = document.getElementById("drawerBody");
+  const sl = r.storyline || {};
+  const geo = r.source_geo || {};
+  const ti = r.threat_intel || {};
+  const vol = sl.volatile_ram || {};
+  const tree = (sl.process_tree && sl.process_tree.ancestry) || [];
+  const logs = sl.correlated_logs || {};
+
+  if(STATE.activeDrawerTab === "storyline"){
+    const locStr = (geo.country && geo.country !== "Unknown")
+      ? `${geo.country}${geo.city && geo.city !== "-" ? ", " + geo.city : ""}`
+      : "Tidak diketahui / lokal";
+    const ispStr = (geo.isp && geo.isp !== "-") ? `${geo.isp}${geo.asn && geo.asn !== "-" ? " (" + geo.asn + ")" : ""}` : "-";
+    const tiHtml = ti.matched
+      ? `<span class="pill pill-CRITICAL">Terdaftar: ${esc(ti.source)} (${esc(ti.malware)})</span>`
+      : `<span class="pill pill-OK">Bersih di feed IOC lokal</span>`;
+    const timeline = sl.timeline || [];
+
+    body.innerHTML = `
+      <div class="sec-lbl">Asal &amp; atribusi</div>
+      <div class="kv-grid">
+        <div class="kv-item"><div class="k">Waktu kejadian</div><div class="v mono">${esc(r.created_at)}</div></div>
+        <div class="kv-item"><div class="k">Teknik MITRE</div><div class="v"><span class="mono">${esc(r.mitre_id || "-")}</span> — ${esc(r.mitre_name || "-")}</div></div>
+        <div class="kv-item"><div class="k">IP sumber</div><div class="v mono">${esc(r.source_ip || "-")}</div></div>
+        <div class="kv-item"><div class="k">IP tujuan / C2</div><div class="v mono">${esc(r.dest_ip || "-")}</div></div>
+        <div class="kv-item"><div class="k">Lokasi &amp; ISP</div><div class="v">${esc(locStr)}<div style="font-size:12px;color:var(--muted)">${esc(ispStr)}</div></div></div>
+        <div class="kv-item"><div class="k">Status Threat Intel</div><div class="v" style="margin-top:2px">${tiHtml}</div></div>
+        <div class="kv-item"><div class="k">Lingkup container / host</div><div class="v mono">${esc(r.container_name ? r.container_name + " (" + (r.container_ip || "-") + ")" : "Host OS")}</div></div>
+        <div class="kv-item"><div class="k">Status mitigasi</div><div class="v"><b>${esc(r.mitigation_status || "-")}</b></div></div>
+      </div>
+
+      <div class="sec-lbl">Kronologi serangan (Kill chain)</div>
+      <div class="killchain">
+        ${timeline.length ? timeline.map((st, idx) => `
+          <div class="kc-step">
+            <span class="kc-num">${idx + 1}</span>
+            <div class="kc-stage">${esc(stageLabel(st.stage))}</div>
+            <div class="kc-detail">${esc(st.detail)}</div>
+          </div>
+        `).join("") : `<div style="color:var(--muted);font-size:13px">Belum ada tahapan kronologi tambahan.</div>`}
+      </div>
+    `;
+    return;
+  }
+
+  if(STATE.activeDrawerTab === "procram"){
+    const nodes = tree.length ? tree : (r.cmdline ? [{pid: r.pid || "-", user: r.user_name || "-", comm: r.category, cmdline: r.cmdline}] : []);
+    body.innerHTML = `
+      <div class="sec-lbl">Pohon silsilah proses</div>
+      <div class="ptree">
+        ${nodes.length ? nodes.map((n, i) => {
+          const isLast = i === nodes.length - 1;
+          const pad = Math.min(i * 14, 42);
+          return `<div class="pnode ${isLast ? 'target' : ''}" style="margin-left:${pad}px">
+            <div class="pnode-head">
+              <div><b>${esc(n.comm || "-")}</b> <span class="mono" style="color:var(--muted)">PID ${esc(n.pid || "-")} · user ${esc(n.user || "-")}</span></div>
+              ${isLast ? `<span class="pill pill-CRITICAL">Proses pemicu</span>` : `<span class="pill pill-NEUTRAL">Induk</span>`}
+            </div>
+            <div class="pnode-cmd">${esc(n.cmdline || "-")}</div>
+          </div>`;
+        }).join("") : `<div class="empty-state" style="padding:18px">Tidak ada jejak proses untuk kategori ini.</div>`}
+      </div>
+
+      <div class="sec-lbl">Bukti memori volatile (diambil saat SIGSTOP)</div>
+      <div class="kv-grid">
+        <div class="kv-item full">
+          <div class="k">Binary &amp; hash SHA-256</div>
+          <div class="v mono">${esc(vol.exe || "-")}</div>
+          ${vol.exe_sha256 && vol.exe_sha256 !== "-" ? `<div style="margin-top:6px;display:flex;align-items:center;gap:8px;flex-wrap:wrap"><span class="mono" style="color:var(--muted)">${esc(vol.exe_sha256)}</span><button class="btn btn-xs" onclick="copyText('${esc(vol.exe_sha256)}','SHA-256 tersalin')">Salin hash</button></div>` : ""}
+        </div>
+        <div class="kv-item"><div class="k">Direktori kerja (CWD)</div><div class="v mono">${esc(vol.cwd || "-")}</div></div>
+        <div class="kv-item"><div class="k">Penyelamatan binary RAM</div><div class="v">${vol.ram_binary_saved ? `<span class="pill pill-CRITICAL">Diselamatkan</span><div class="mono" style="margin-top:4px;color:var(--muted)">${esc(vol.ram_binary_saved)}</div>` : "Tidak ada binary terhapus"}</div></div>
+        <div class="kv-item full"><div class="k">Socket jaringan aktif</div><div class="v mono">${esc((vol.sockets || []).join("\n") || "-")}</div></div>
+        <div class="kv-item full"><div class="k">File &amp; deskriptor terbuka (FD)</div><div class="v mono">${esc((vol.open_fds || []).slice(0, 8).join("\n") || "-")}</div></div>
+        <div class="kv-item full"><div class="k">Memory maps mencurigakan (memfd / deleted)</div><div class="v mono">${esc((vol.suspicious_maps || []).slice(0, 6).join("\n") || "Tidak ada")}</div></div>
+      </div>
+    `;
+    return;
+  }
+
+  if(STATE.activeDrawerTab === "logs"){
+    const keys = Object.keys(logs);
+    const lf = STATE.logFilter.toLowerCase();
+    body.innerHTML = `
+      <div style="display:flex;gap:8px;margin-bottom:14px">
+        <input class="select-clean" style="flex:1;height:34px" placeholder="Filter isi log di case ini..." value="${esc(STATE.logFilter)}" oninput="STATE.logFilter=this.value;renderDrawerBody()">
+      </div>
+      ${keys.length ? keys.map(k => {
+        const lines = (logs[k] || []).filter(l => !lf || l.toLowerCase().includes(lf));
+        return `<div class="log-group">
+          <div class="log-group-head"><span class="mono">${esc(k)}</span><span style="color:var(--muted)">${lines.length} baris</span></div>
+          <pre class="logbox" style="margin-top:0">${esc(lines.join("\n") || "(tidak ada baris yang cocok)")}</pre>
+        </div>`;
+      }).join("") : `<div class="empty-state"><strong>Belum ada log korelasi</strong>Insiden ini tidak memiliki baris log Nginx, Docker, atau auditd terkait dalam jendela ±2 menit.</div>`}
+    `;
+    return;
+  }
+
+  if(STATE.activeDrawerTab === "actions"){
+    const summaryTxt = [
+      `Case: ${r.case_id} (${sevLabel(r.severity)})`,
+      `Waktu: ${r.created_at}`,
+      `Judul: ${r.title}`,
+      `MITRE: ${r.mitre_id} - ${r.mitre_name}`,
+      `IP: ${r.source_ip || "-"} -> ${r.dest_ip || "-"}`,
+      `Container: ${r.container_name || "Host OS"} (${r.container_ip || "-"})`,
+      `Mitigasi: ${r.mitigation_status}`,
+      `Command: ${r.cmdline || "-"}`,
+    ].join("\n");
+
+    body.innerHTML = `
+      <div class="action-block">
+        <h4>Status investigasi</h4>
+        <p>Tandai insiden ini selesai setelah Anda memastikan akar penyebab sudah aman ditangani.</p>
+        <div class="action-row">
+          <button class="btn ${r.resolved ? '' : 'btn-ok'}" type="button" onclick="toggleResolve('${esc(r.case_id)}', ${!r.resolved})">
+            ${r.resolved ? 'Buka kembali investigasi' : 'Tandai selesai'}
+          </button>
+          <button class="btn" type="button" id="copySumBtn">Salin ringkasan teks</button>
+        </div>
+      </div>
+
+      ${r.container_name ? `
+      <div class="action-block">
+        <h4>Tindakan cepat container (${esc(r.container_name)})</h4>
+        <p>Periksa log terbaru container atau lanjutkan kembali jika sebelumnya di-pause otomatis.</p>
+        <div class="action-row">
+          <button class="btn" type="button" onclick="closeCase();switchSection('containers');viewLogs('${esc(r.container_name)}')">Lihat log container</button>
+          <button class="btn btn-ok" type="button" onclick="unpauseC('${esc(r.container_name)}')">Unpause container</button>
+        </div>
+      </div>` : ""}
+
+      <div class="action-block">
+        <h4>Arsip &amp; ekspor laporan</h4>
+        <p>Jika diperlukan untuk dokumentasi audit eksternal, Anda dapat mengunduh bundel forensik lengkap case ini.</p>
+        <div class="action-row">
+          <a class="btn btn-sm" href="/api/incidents/${encodeURIComponent(r.case_id)}/markdown" target="_blank">Unduh laporan lengkap</a>
+          <button class="btn btn-sm" type="button" id="dlJsonBtn">Unduh data JSON</button>
+        </div>
+      </div>
+    `;
+    document.getElementById("copySumBtn").onclick = () => copyText(summaryTxt, "Ringkasan insiden tersalin");
+    document.getElementById("dlJsonBtn").onclick = () => {
+      const blob = new Blob([JSON.stringify(r, null, 2)], {type:"application/json"});
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = `${r.case_id}.json`;
+      a.click();
+    };
+  }
+}
+
+async function toggleResolve(cid, val){
+  await api(`/api/incidents/${encodeURIComponent(cid)}/resolve`, {method:"POST", body:JSON.stringify({resolved:val})});
+  toast(val ? "Insiden ditandai selesai" : "Insiden dibuka kembali");
+  await refreshAll();
+  if(STATE.currentCase && STATE.currentCase.case_id === cid){
+    STATE.currentCase.resolved = val;
+    renderDrawerHeader();
+    renderDrawerBody();
+  }
+}
+
+async function clearSimulations(){
+  if(!confirm("Hapus semua catatan simulasi dari riwayat?")) return;
+  const r = await api("/api/simulations/clear", {method:"POST", body:"{}"});
+  toast(`${r.deleted} catatan simulasi dihapus`);
+  if(STATE.currentCase && STATE.currentCase.is_simulated) closeCase();
+  await refreshAll();
+}
+
+// ============================================================================
+// Containers & Quarantine (with Live Search)
+// ============================================================================
+
+async function loadContainment(){
+  const d = await api("/api/containment");
+  STATE.containers = d.containers || [];
+  STATE.quarantined = d.quarantined || [];
+  renderContainers();
+  renderQuarantine();
+}
+
+function renderContainers(){
+  const q = STATE.query;
+  const rows = STATE.containers.filter(c => !q || `${c.name} ${c.image} ${c.status} ${c.state}`.toLowerCase().includes(q));
+  document.getElementById("contMeta").textContent = `${rows.length} dari ${STATE.containers.length} container`;
+  document.getElementById("contBody").innerHTML = rows.length ? rows.map(c => {
+    const paused = c.state === "paused";
+    const cls = paused ? "pill-CRITICAL" : (c.state === "running" ? "pill-OK" : "pill-MEDIUM");
+    return `<tr>
+      <td class="mono"><b>${esc(c.name)}</b></td>
+      <td class="mono" style="color:var(--muted)">${esc(c.image)}</td>
+      <td><span class="pill ${cls}">${esc(c.status)}</span></td>
+      <td style="text-align:right;white-space:nowrap">
+        <button class="btn btn-xs" onclick="viewLogs('${esc(c.name)}')">Log</button>
+        ${paused ? `<button class="btn btn-xs btn-ok" onclick="unpauseC('${esc(c.name)}')">Unpause</button>` : ""}
+      </td>
+    </tr>`;
+  }).join("") : `<tr><td colspan="4"><div class="empty-state">Tidak ada container yang cocok dengan pencarian.</div></td></tr>`;
+}
+
+function renderQuarantine(){
+  const q = STATE.query;
+  const rows = STATE.quarantined.filter(x => !q || `${x.original} ${x.reason} ${x.sha256} ${x.ts}`.toLowerCase().includes(q));
+  document.getElementById("quarMeta").textContent = `${rows.length} catatan karantina`;
+  document.getElementById("quarBody").innerHTML = rows.length ? rows.map(x => `<tr>
+    <td class="mono" style="white-space:nowrap">${esc(x.ts || "-")}</td>
+    <td class="mono">${esc(x.original || "-")}</td>
+    <td><div>${esc(x.reason || "-")}</div><div class="mono" style="color:var(--muted)">SHA-256: ${esc((x.sha256||"").slice(0,24))}…</div></td>
+    <td style="text-align:right;white-space:nowrap">${x.exists ? `
+      <button class="btn btn-xs" onclick="previewQuar('${esc(x.id)}')">Inspeksi</button>
+      <button class="btn btn-xs btn-danger" onclick="deleteQuar('${esc(x.id)}')">Hapus</button>
+    ` : `<span style="color:var(--muted);font-size:12px">Sudah dihapus</span>`}</td>
+  </tr>`).join("") : `<tr><td colspan="4"><div class="empty-state"><strong>Ruang karantina bersih</strong>Tidak ada file berbahaya yang tersimpan saat ini.</div></td></tr>`;
+}
+
+async function viewLogs(name){
+  const d = await api("/api/containers/" + encodeURIComponent(name) + "/logs");
+  document.getElementById("contLogsTitle").textContent = `Log terakhir: ${name}`;
+  document.getElementById("contLogsBox").textContent = d.logs || "(tidak ada output log)";
+  document.getElementById("contLogsWrap").classList.remove("hidden");
+  document.getElementById("contLogsWrap").scrollIntoView({behavior:"smooth", block:"nearest"});
+}
+
+async function unpauseC(name){
+  if(!confirm(`Lanjutkan container ${name}? Pastikan Anda sudah memeriksa lognya.`)) return;
+  await api("/api/containers/" + encodeURIComponent(name) + "/unpause", {method:"POST", body:"{}"});
+  toast(`Container ${name} dilanjutkan kembali`);
+  await loadContainment();
+  await refreshAll();
+}
+
+async function previewQuar(qid){
+  const d = await api("/api/quarantine/" + encodeURIComponent(qid) + "/preview");
+  document.getElementById("quarPrevTitle").textContent = `Pratinjau read-only: ${qid}`;
+  document.getElementById("quarPreviewBox").textContent = d.preview;
+  document.getElementById("quarPrevWrap").classList.remove("hidden");
+}
+
+async function deleteQuar(qid){
+  if(!confirm(`Hapus permanen file karantina ${qid}?`)) return;
+  await api("/api/quarantine/" + encodeURIComponent(qid) + "/delete", {method:"POST", body:"{}"});
+  toast("File karantina dihapus permanen");
+  await loadContainment();
+  await refreshAll();
+}
+
+// ============================================================================
+// Threat Intel, Simulation & Audit
+// ============================================================================
+
+async function runLookup(){
+  const q = document.getElementById("lookupInput").value.trim();
+  if(!q) return;
+  const out = document.getElementById("lookupOut");
+  out.innerHTML = `<div style="color:var(--muted);font-size:13px">Memeriksa ${esc(q)}...</div>`;
+  try{
+    const d = await api("/api/intel/lookup?q=" + encodeURIComponent(q));
+    const ti = d.threat_intel || {};
+    const g = d.geoip || {};
+    out.innerHTML = `
+      <div class="kv-grid" style="margin-bottom:0">
+        <div class="kv-item"><div class="k">Indikator</div><div class="v mono">${esc(d.query)}</div></div>
+        <div class="kv-item"><div class="k">Status Threat Intel</div><div class="v">${ti.matched ? `<span class="pill pill-CRITICAL">Berbahaya: ${esc(ti.source)} (${esc(ti.malware)})</span>` : `<span class="pill pill-OK">Tidak ditemukan di daftar IOC lokal</span>`}</div></div>
+        <div class="kv-item"><div class="k">Lokasi geografis</div><div class="v">${esc(g.country || "-")} ${g.city && g.city !== "-" ? "· " + esc(g.city) : ""}</div></div>
+        <div class="kv-item"><div class="k">ISP / ASN &amp; rDNS</div><div class="v">${esc(g.isp || "-")} ${g.asn && g.asn !== "-" ? "(" + esc(g.asn) + ")" : ""}<div class="mono" style="color:var(--muted)">${esc(g.rdns || "-")}</div></div></div>
+      </div>
+    `;
+  }catch(err){
+    out.innerHTML = `<div class="err-msg">${esc(err.message)}</div>`;
+  }
+}
+
+async function syncFeeds(){
+  toast("Menyinkronkan feed Abuse.ch & Spamhaus...");
+  const d = await api("/api/intel/sync", {method:"POST", body:"{}"});
+  toast(`Feed diperbarui: ${d.added} indikator aktif`);
+  await refreshAll();
+}
+
+async function runSim(sc){
+  const tg = document.getElementById("simTg").checked;
+  const d = await api("/api/simulate", {method:"POST", body:JSON.stringify({scenario:sc, telegram:tg})});
+  toast(`Simulasi ${d.case_id} selesai` + (tg ? " & dikirim ke Telegram" : ""));
+  switchSection("incidents");
+  await refreshAll();
+  await openCase(d.case_id);
+}
+
+async function loadAudit(){
+  const d = await api("/api/audit");
+  STATE.auditEvents = d.events || [];
+  renderAudit();
+}
+
+function renderAudit(){
+  const q = STATE.query;
+  const rows = STATE.auditEvents.filter(e => !q || `${e.actor} ${e.action} ${e.target} ${e.detail}`.toLowerCase().includes(q));
+  document.getElementById("auditMeta").textContent = `${rows.length} catatan`;
+  document.getElementById("auditBody").innerHTML = rows.length ? rows.map(e => `<tr>
+    <td class="mono" style="white-space:nowrap">${esc(e.created_at)}</td>
+    <td>${esc(e.actor)}</td>
+    <td class="mono">${esc(e.action)}</td>
+    <td class="mono">${esc(e.target)}</td>
+    <td style="color:var(--ink-2)">${esc(e.detail)}</td>
+  </tr>`).join("") : `<tr><td colspan="5"><div class="empty-state">Belum ada log aktivitas yang cocok.</div></td></tr>`;
+}
+
+function checkHashCase(){
+  const m = location.hash.match(/^#case\/(CASE-[A-Za-z0-9-]+)$/);
+  if(m) openCase(m[1]);
+}
+window.addEventListener("hashchange", checkHashCase);
+
+(async () => {
+  try{
+    await refreshAll();
+    showApp();
+    checkHashCase();
+  }catch(e){
+    showLogin();
+  }
+})();
+</script>
+</body>
+</html>
