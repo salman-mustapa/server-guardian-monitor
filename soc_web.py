@@ -392,7 +392,13 @@ class GuardianSocHandler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Security-Policy", "default-src 'self' 'unsafe-inline'; img-src 'self' data:")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self' 'unsafe-inline'; "
+            "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+            "font-src 'self' https://fonts.gstatic.com; "
+            "img-src 'self' data:",
+        )
 
     def _send_json(self, data: dict[str, Any], status: int = 200, extra_headers: dict[str, str] | None = None) -> None:
         raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
