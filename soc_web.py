@@ -43,10 +43,10 @@ DEFAULT_ENV_PATH = BASE_DIR / ".env"
 UI_HTML_PATH = BASE_DIR / "soc_ui.html"
 FAVICON_SVG = (
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
-    '<rect width="64" height="64" rx="14" fill="#14171f"/>'
+    '<rect width="64" height="64" rx="14" fill="#ffffff" stroke="#cbd5e1" stroke-width="2"/>'
     '<path d="M32 9L13 17v14c0 13 8.2 22.8 19 26 10.8-3.2 19-13 19-26V17L32 9z" '
-    'fill="#2563eb" stroke="#60a5fa" stroke-width="2"/>'
-    '<path d="M23.5 32.5l5.8 5.8 11.7-12.5" fill="none" stroke="#f8fafc" stroke-width="4.2" '
+    'fill="#2563eb"/>'
+    '<path d="M23.5 32.5l5.8 5.8 11.7-12.5" fill="none" stroke="#ffffff" stroke-width="4.2" '
     'stroke-linecap="round" stroke-linejoin="round"/></svg>'
 )
 
@@ -500,7 +500,7 @@ class GuardianSocHandler(BaseHTTPRequestHandler):
             sev = (qs.get("severity") or [""])[0]
             cat = (qs.get("category") or [""])[0]
             sim = (qs.get("sim") or ["1"])[0] != "0"
-            items = self.server.store.list_incidents(limit=200, severity=sev, category=cat, query=q, include_simulated=sim)
+            items = self.server.store.list_incidents(limit=500, severity=sev, category=cat, query=q, include_simulated=sim)
             self._send_json({"ok": True, "incidents": items})
             return
 
@@ -542,8 +542,27 @@ class GuardianSocHandler(BaseHTTPRequestHandler):
             if not re.match(r"^[a-zA-Z0-9_.-]{1,64}$", cname):
                 self._send_json({"error": "Nama container tidak valid"}, status=400)
                 return
-            out = soc_engine.run_cmd_safe(["docker", "logs", "--tail", "40", cname], timeout=6)
-            self._send_json({"ok": True, "logs": soc_engine.redact_secrets(out)[-12000:]})
+            import subprocess
+            try:
+                res = subprocess.run(
+                    ["docker", "logs", "--tail", "120", "--timestamps", cname],
+                    capture_output=True,
+                    text=True,
+                    timeout=6,
+                    check=False,
+                )
+                combined = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
+            except Exception:
+                combined = ""
+            details = sw.get_container_details(cname)
+            self._send_json(
+                {
+                    "ok": True,
+                    "name": cname,
+                    "logs": soc_engine.redact_secrets(combined)[-24000:],
+                    "details": details,
+                }
+            )
             return
 
         if path.startswith("/api/quarantine/") and path.endswith("/preview"):
