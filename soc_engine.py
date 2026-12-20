@@ -13,6 +13,7 @@ Pure Python 3 stdlib (zero external dependencies, minimal RAM footprint).
 from __future__ import annotations
 
 import base64
+import codecs
 import hashlib
 import html
 import ipaddress
@@ -33,6 +34,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+import zlib
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -1269,86 +1271,281 @@ def defang_ioc(value: str) -> str:
     return out.replace(".", "[.]")
 
 
+def _bytes_to_readable(raw: bytes) -> str:
+    if not raw:
+        return ""
+    # Try gzip / raw deflate / zlib decompression automatically (common in PHP/PS/Python stagers!)
+    for wbits in (16 + zlib.MAX_WBITS, zlib.MAX_WBITS, -zlib.MAX_WBITS):
+        if len(raw) >= 4:
+            try:
+                decomp = zlib.decompress(raw, wbits)
+                if decomp:
+                    raw = decomp
+                    break
+            except Exception:
+                pass
+    # PowerShell UTF-16LE check
+    if b"\x00" in raw[:32] and len(raw) % 2 == 0:
+        try:
+            txt = raw.decode("utf-16le", errors="strict")
+            if txt and sum(32 <= ord(c) < 127 or c in "\r\n\t" for c in txt) >= len(txt) * 0.72:
+                return txt.strip()[:1600]
+        except Exception:
+            pass
+    try:
+        txt = raw.decode("utf-8", errors="ignore").strip()
+        if txt and sum(32 <= ord(c) < 127 or c in "\r\n\t" for c in txt) >= len(txt) * 0.72:
+            return txt[:1600]
+    except Exception:
+        pass
+    return ""
+
+
 def _try_decode_b64_snippet(b64_str: str) -> str:
-    clean = re.sub(r"\s+", "", b64_str)
-    if len(clean) < 12 or len(clean) > 8192:
+    clean = re.sub(r"\s+", "", b64_str).replace("-", "+").replace("_", "/")
+    if len(clean) < 12 or len(clean) > 16384:
         return ""
     pad = "=" * ((4 - len(clean) % 4) % 4)
     try:
         raw = base64.b64decode(clean + pad, validate=False)
     except Exception:
         return ""
-    if not raw:
-        return ""
-    # PowerShell -EncodedCommand uses UTF-16LE (many null bytes at odd indices)
-    if b"\x00" in raw[:32] and len(raw) % 2 == 0:
+    return _bytes_to_readable(raw)
+
+
+def _decode_char_codes(text: str) -> tuple[str, list[str]]:
+    layers: list[str] = []
+    out = text
+
+    # 1. JS String.fromCharCode(104,116,116,112...)
+    def _repl_fcc(m: re.Match[str]) -> str:
+        nums = [int(x) for x in re.findall(r"\d+", m.group(1)) if 9 <= int(x) <= 126]
+        return "'" + "".join(chr(n) for n in nums) + "'" if len(nums) >= 3 else m.group(0)
+
+    nxt = re.sub(r"String\.fromCharCode\s*\(([\d,\s]+)\)", _repl_fcc, out, flags=re.IGNORECASE)
+    if nxt != out:
+        out = nxt
+        layers.append("JS String.fromCharCode")
+
+    # 2. PHP/Python chr(104).chr(116)... or [char]104+[char]116...
+    def _repl_chr_chain(m: re.Match[str]) -> str:
+        nums = [int(x) for x in re.findall(r"(?:chr\s*\(\s*|\[char\]\s*)(\d+)", m.group(0), re.IGNORECASE) if 9 <= int(x) <= 126]
+        return "'" + "".join(chr(n) for n in nums) + "'" if len(nums) >= 3 else m.group(0)
+
+    nxt = re.sub(
+        r"(?:(?:chr\s*\(\s*\d+\s*\)|\[char\]\s*\d+)\s*(?:\+|\.)\s*){2,}(?:chr\s*\(\s*\d+\s*\)|\[char\]\s*\d+)",
+        _repl_chr_chain,
+        out,
+        flags=re.IGNORECASE,
+    )
+    if nxt != out:
+        out = nxt
+        layers.append("ASCII chr()/[char] chain")
+
+    # 3. Hex escapes (\x68\x74\x74\x70...)
+    def _repl_hex(m: re.Match[str]) -> str:
         try:
-            txt = raw.decode("utf-16le", errors="strict")
-            if sum(32 <= ord(c) < 127 or c in "\r\n\t" for c in txt) >= len(txt) * 0.75:
-                return txt.strip()[:800]
+            b = bytes.fromhex(m.group(0).replace("\\x", ""))
+            txt = b.decode("utf-8", errors="ignore")
+            return txt if txt and sum(32 <= ord(c) < 127 for c in txt) >= len(txt) * 0.7 else m.group(0)
         except Exception:
-            pass
-    try:
-        txt = raw.decode("utf-8", errors="ignore").strip()
-        if txt and sum(32 <= ord(c) < 127 or c in "\r\n\t" for c in txt) >= len(txt) * 0.75:
-            return txt[:800]
-    except Exception:
-        pass
-    return ""
+            return m.group(0)
+
+    nxt = re.sub(r"(?:\\x[0-9a-fA-F]{2}){3,}", _repl_hex, out)
+    if nxt != out:
+        out = nxt
+        layers.append("Hex escape (\\xHH)")
+
+    # 4. Bash ANSI-C Octal escapes ($'\143\165\162\154')
+    def _repl_oct(m: re.Match[str]) -> str:
+        vals = [int(o, 8) for o in re.findall(r"\\([0-7]{3})", m.group(1))]
+        txt = "".join(chr(v) for v in vals if 9 <= v <= 126)
+        return txt if len(txt) >= 2 else m.group(0)
+
+    nxt = re.sub(r"\$'((?:\\[0-7]{3}){2,})'", _repl_oct, out)
+    if nxt != out:
+        out = nxt
+        layers.append("Bash Octal ($'\\ooo')")
+
+    # 5. Unicode escapes (\u0063\u0075\u0072\u006c)
+    def _repl_uni(m: re.Match[str]) -> str:
+        vals = [int(u, 16) for u in re.findall(r"\\u([0-9a-fA-F]{4})", m.group(0))]
+        txt = "".join(chr(v) for v in vals if 9 <= v <= 126)
+        return txt if len(txt) >= 3 else m.group(0)
+
+    nxt = re.sub(r"(?:\\u[0-9a-fA-F]{4}){3,}", _repl_uni, out)
+    if nxt != out:
+        out = nxt
+        layers.append("Unicode escape (\\uXXXX)")
+
+    # 6. PowerShell format operator ("{1}{0}" -f 'tp://','ht')
+    def _repl_psf(m: re.Match[str]) -> str:
+        fmt = m.group(1)
+        args = re.findall(r"['\"]([^'\"]*)['\"]", m.group(2))
+        if not args:
+            return m.group(0)
+        res = fmt
+        for idx, val in enumerate(args):
+            res = res.replace("{" + str(idx) + "}", val)
+        return "'" + res + "'"
+
+    nxt = re.sub(r"['\"]([^'\"]*\{0\}[^'\"]*)['\"]\s*-f\s*((?:['\"][^'\"]*['\"]\s*,?\s*)+)", _repl_psf, out, flags=re.IGNORECASE)
+    if nxt != out:
+        out = nxt
+        layers.append("PowerShell -f format")
+
+    return out, layers
 
 
-def deobfuscate_payload(raw_text: str) -> tuple[str, list[dict[str, str]], bool]:
+def deobfuscate_payload(raw_text: str) -> tuple[str, list[dict[str, str]], bool, list[str]]:
     """
-    Reverse common AI/attacker payload obfuscation:
-    - URL encoding (%27, %20), ${IFS}/$IFS
-    - Quote-splitting (c''url, w""get) & PowerShell backtick evasion (`D`o`w`n`l`o`a`d)
-    - String concatenation ('ht' + 'tp://...', 'Amsi'+'Utils', "a"+"b")
-    - Inline Base64 / PowerShell -EncodedCommand decoding
+    Multi-pass recursive payload de-obfuscator (handles stacked AI/attacker evasion):
+    - Double URL-decode, $IFS, caret (^), backtick (`), backslash char-splitting (c\\u\\r\\l)
+    - Quote-splitting (c''url), string concatenation ('a'+'b', PHP 'a'.'b')
+    - Hex (\\xHH, xxd -r -p, fromhex), Octal ($'\\ooo'), Unicode (\\uXXXX), chr()/fromCharCode/[char], PS -f
+    - Inline variable substitution ($u='http://...'), ROT13, string reversal (rev/strrev)
+    - Recursive Base64 (UTF-8, PowerShell UTF-16LE) + Gzip/Deflate/Zlib auto-decompression!
     """
     if not raw_text:
-        return "", [], False
+        return "", [], False, []
 
     text = raw_text.strip()
-    if "%" in text:
-        try:
-            text = urllib.parse.unquote(text)
-        except Exception:
-            pass
+    layers: list[str] = []
 
-    text = re.sub(r"\$\{?IFS\}?", " ", text)
-    # Remove PowerShell backtick obfuscation inside words (not newline escapes like `n `r `t)
-    text = re.sub(r"`([A-Za-z])(?<!`[nrt0abfv])", r"\1", text)
-    # Collapse empty quote pairs (c''url -> curl)
-    text = text.replace("''", "").replace('""', "")
+    # 1. Double URL-decode (up to 2 passes)
+    for _ in range(2):
+        if "%" in text:
+            try:
+                dec_u = urllib.parse.unquote(text)
+                if dec_u != text:
+                    text = dec_u
+                    if "URL-decoding" not in layers:
+                        layers.append("URL-decoding")
+                    continue
+            except Exception:
+                pass
+        break
 
-    # Collapse string concatenation across quotes iteratively ('ht' + 'tp://' -> 'http://')
-    for _ in range(10):
-        nxt = re.sub(r"'\s*\+\s*'", "", text)
-        nxt = re.sub(r'"\s*\+\s*"', "", nxt)
+    # 2. Shell $IFS, caret (^), backtick (`), quote-split (''), backslash-in-word (c\u\r\l)
+    nxt = re.sub(r"\$\{?IFS\}?", " ", text)
+    if nxt != text:
+        text = nxt
+        layers.append("Shell $IFS")
+
+    nxt = re.sub(r"`([A-Za-z])(?<!`[nrt0abfv])", r"\1", text)
+    if nxt != text:
+        text = nxt
+        layers.append("PowerShell backtick (`)")
+
+    nxt = re.sub(r"(?<=[A-Za-z])\^(?=[A-Za-z])", "", text)
+    if nxt != text:
+        text = nxt
+        layers.append("CMD caret (^)")
+
+    nxt = re.sub(r"\b([a-zA-Z])\\([a-zA-Z])(?:\\([a-zA-Z]))*", lambda m: m.group(0).replace("\\", ""), text)
+    if nxt != text:
+        text = nxt
+        layers.append("Backslash char-split")
+
+    nxt = text.replace("''", "").replace('""', "")
+    if nxt != text:
+        text = nxt
+        layers.append("Quote-splitting")
+
+    # 3. Char codes / Hex / Octal / Unicode / PS -f
+    text, char_layers = _decode_char_codes(text)
+    layers.extend(char_layers)
+
+    # 4. String concatenation across quotes ('a'+'b', "a"+"b", PHP 'a'.'b')
+    concat_changed = False
+    for _ in range(12):
+        nxt = re.sub(r"'\s*(?:\+|\.)\s*'", "", text)
+        nxt = re.sub(r'"\s*(?:\+|\.)\s*"', "", nxt)
         if nxt == text:
             break
         text = nxt
+        concat_changed = True
+    if concat_changed:
+        layers.append("String concatenation (+ / .)")
 
-    # Decode inline Base64 blocks (-EncodedCommand / -enc / base64_decode / echo ... | base64 -d)
-    decoded_b64: list[dict[str, str]] = []
+    # 5. Simple inline variable resolution ($u='http://...'; ... $u) for clarity
+    var_map: dict[str, str] = {}
+    for m in re.finditer(r"(?:^|[;\s])(\$?[A-Za-z_][A-Za-z0-9_]{0,18})\s*=\s*['\"]([^'\"]{4,220})['\"]", text):
+        vname = m.group(1).lstrip("$")
+        vval = m.group(2)
+        if vname.lower() not in ("type", "path", "method", "header", "user") and any(
+            k in vval.lower() for k in ("http", "download", "amsi", "webclient", ".exe", ".sh", ".cs", ".bin", "/tmp/", "c:\\")
+        ):
+            var_map[vname] = vval
+    if var_map:
+        layers.append(f"Variable resolution ({len(var_map)} var)")
+
+    # 6. Multi-format payload decoders (Base64, Gzip+B64, Hex/xxd, ROT13, Reversed strings)
+    decoded_blocks: list[dict[str, str]] = []
+    seen_vals: set[str] = set()
+
+    def _add_decoded(method: str, val: str) -> None:
+        if val and val not in seen_vals:
+            seen_vals.add(val)
+            decoded_blocks.append({"method": method, "decoded": redact_secrets(val)})
+            if method not in layers:
+                layers.append(method)
+
+    # 6a. Reversed Base64 (`echo '...' | rev | base64 -d`)
+    for m in re.finditer(r"echo\s+['\"]?([A-Za-z0-9+/=_-]{16,})['\"]?\s*\|\s*rev\s*\|\s*base64\s+(?:-d|--decode)", text, re.IGNORECASE):
+        dec = _try_decode_b64_snippet(m.group(1)[::-1])
+        if dec:
+            _add_decoded("Reversed Base64 (rev|base64 -d)", dec)
+
+    # 6b. Standard / PowerShell / PHP / Python / Node Base64 (also auto-gunzips!)
     b64_patterns = [
-        ("PowerShell -EncodedCommand", re.compile(r"(?:^|\s)-(?:enc|encodedcommand|e)\s+([A-Za-z0-9+/=]{16,})", re.IGNORECASE)),
-        ("PHP/JS base64_decode", re.compile(r"base64_decode\s*\(\s*['\"]([A-Za-z0-9+/=]{16,})['\"]", re.IGNORECASE)),
-        ("Shell base64 -d", re.compile(r"echo\s+['\"]?([A-Za-z0-9+/=]{16,})['\"]?\s*\|\s*base64\s+(?:-d|--decode)", re.IGNORECASE)),
+        ("PowerShell -EncodedCommand", re.compile(r"(?:^|\s)-(?:enc|encodedcommand|e)\s+([A-Za-z0-9+/=_-]{16,})", re.IGNORECASE)),
+        ("PowerShell FromBase64String", re.compile(r"FromBase64String\s*\(\s*['\"]([A-Za-z0-9+/=_-]{16,})['\"]", re.IGNORECASE)),
+        ("PHP/JS base64_decode", re.compile(r"base64_decode\s*\(\s*['\"]([A-Za-z0-9+/=_-]{16,})['\"]", re.IGNORECASE)),
+        ("Python b64decode", re.compile(r"b64decode\s*\(\s*b?['\"]([A-Za-z0-9+/=_-]{16,})['\"]", re.IGNORECASE)),
+        ("Node Buffer.from(base64)", re.compile(r"Buffer\.from\s*\(\s*['\"]([A-Za-z0-9+/=_-]{16,})['\"]\s*,\s*['\"]base64['\"]", re.IGNORECASE)),
+        ("Shell base64 -d", re.compile(r"echo\s+(?:-[en]+\s+)?['\"]?([A-Za-z0-9+/=_-]{16,})['\"]?\s*\|\s*base64\s+(?:-d|--decode)", re.IGNORECASE)),
     ]
-    seen_b64: set[str] = set()
     for label, pat in b64_patterns:
         for m in pat.finditer(text):
-            b64_val = m.group(1)
-            if b64_val in seen_b64:
-                continue
-            seen_b64.add(b64_val)
-            dec = _try_decode_b64_snippet(b64_val)
+            dec = _try_decode_b64_snippet(m.group(1))
             if dec:
-                decoded_b64.append({"method": label, "decoded": redact_secrets(dec)})
+                _add_decoded(label, dec)
+                # Peel 2nd nested layer if decoded text itself contains obfuscation or base64!
+                sub_dec, sub_blocks, _, sub_layers = deobfuscate_payload(dec) if len(dec) > 12 and dec != text else ("", [], False, [])
+                for sb in sub_blocks[:2]:
+                    _add_decoded(f"Nested -> {sb['method']}", sb["decoded"])
+                if sub_dec and sub_dec != dec and sub_layers:
+                    _add_decoded("Nested De-obfuscated", sub_dec)
 
-    was_obfuscated = (text != raw_text.strip()) or bool(decoded_b64)
-    return text, decoded_b64, was_obfuscated
+    # 6c. Hex string streams (`echo 6375726c... | xxd -r -p`, `bytes.fromhex('...')`, `hex2bin('...')`)
+    hex_patterns = [
+        ("Hex xxd -r -p", re.compile(r"echo\s+(?:-[en]+\s+)?['\"]?([0-9a-fA-F]{16,})['\"]?\s*\|\s*xxd\s+-r", re.IGNORECASE)),
+        ("Python/PHP fromhex/hex2bin", re.compile(r"(?:fromhex|hex2bin)\s*\(\s*['\"]([0-9a-fA-F]{16,})['\"]", re.IGNORECASE)),
+    ]
+    for label, pat in hex_patterns:
+        for m in pat.finditer(text):
+            try:
+                dec = _bytes_to_readable(bytes.fromhex(m.group(1)))
+                if dec:
+                    _add_decoded(label, dec)
+            except ValueError:
+                pass
+
+    # 6d. ROT13 (`str_rot13('...')`)
+    for m in re.finditer(r"str_rot13\s*\(\s*['\"]([^'\"]{8,1000})['\"]", text, re.IGNORECASE):
+        dec = codecs.decode(m.group(1), "rot_13")
+        if dec:
+            _add_decoded("ROT13 (str_rot13)", dec)
+
+    # 6e. Reversed strings (`echo '...' | rev`, `strrev('...')`)
+    for m in re.finditer(r"(?:strrev\s*\(\s*['\"]([^'\"]{8,500})['\"]|echo\s+['\"]([^'\"]{8,500})['\"]\s*\|\s*rev(?!\s*\|\s*base64))", text, re.IGNORECASE):
+        raw_rev = m.group(1) or m.group(2)
+        if raw_rev:
+            _add_decoded("Reversed String (rev/strrev)", raw_rev[::-1])
+
+    was_obfuscated = (text != raw_text.strip()) or bool(decoded_blocks) or bool(layers)
+    return text, decoded_blocks, was_obfuscated, layers
 
 
 def analyze_payload_forensics(
@@ -1358,14 +1555,14 @@ def analyze_payload_forensics(
 ) -> dict[str, Any]:
     """
     Full SOC Analyst Payload Breakdown:
-    - De-obfuscates string-split/concat/base64 payloads
+    - Multi-pass recursive de-obfuscation (string concat, hex, octal, unicode, chr, PS -f, ROT13, rev, Base64+Gzip)
     - Extracts URLs (raw + defanged + filenames), IPs (+ Threat Intel & GeoIP), Domains (+ Threat Intel), Dropped Paths
-    - Translates attacker techniques into clear step-by-step Indonesian intent with MITRE ATT&CK tags
+    - Translates attacker techniques into clear step-by-step Indonesian intent with MITRE ATT&CK tags & risk score
     """
     if not raw_text or raw_text.strip() in ("", "-"):
         return {}
 
-    deobf, decoded_b64, was_obfuscated = deobfuscate_payload(raw_text)
+    deobf, decoded_b64, was_obfuscated, decoding_layers = deobfuscate_payload(raw_text)
     combined = deobf + ("\n" + "\n".join(x["decoded"] for x in decoded_b64) if decoded_b64 else "")
 
     # 1. Extract URLs & downloaded filenames
@@ -1416,7 +1613,6 @@ def analyze_payload_forensics(
     domains: list[dict[str, Any]] = []
     seen_doms: set[str] = set()
     dom_candidates: list[str] = [u["host"] for u in urls if u["host"] != "-"]
-    # Dynamic DNS exfil patterns like `.elosrce.zmim.cc` or `nslookup foo.bar.cc 84.200.89.62`
     for m in re.finditer(r"['\"]([a-zA-Z0-9._-]*\.[a-zA-Z0-9-]+\.[a-zA-Z]{2,12})['\"]", combined):
         d = m.group(1).lstrip(".").lower()
         if not d.startswith(("system.", "microsoft.", "windows.")):
@@ -1428,7 +1624,6 @@ def analyze_payload_forensics(
         d = cand.strip().lower().lstrip(".")
         if not d or "." not in d or d in seen_doms:
             continue
-        # Skip raw IPv4 or common code file extensions mistaken for domains
         try:
             ipaddress.ip_address(d)
             continue
@@ -1450,93 +1645,132 @@ def analyze_payload_forensics(
         if p not in seen_paths:
             seen_paths.add(p)
             dropped_paths.append(p)
-    for m in re.finditer(r"(/(?:tmp|dev/shm|var/tmp|var/www|etc|proc)/[^\s'\"\)\];,<>]+)", combined):
+    for m in re.finditer(r"(/(?:tmp|dev/shm|var/tmp|var/www|etc|proc|var/run)/[^\s'\"\)\];,<>]+)", combined):
         p = m.group(1).rstrip(".,;)'\"")
         if p not in seen_paths:
             seen_paths.add(p)
             dropped_paths.append(p)
 
-    # 5. Step-by-Step Plain-Indonesian Attacker Intent & Technique Breakdown
+    # 5. Step-by-Step Plain-Indonesian Attacker Intent & Technique Breakdown (Modern 2025-2026 Landscape)
     intent_steps: list[dict[str, str]] = []
-    rules: list[tuple[str, str, str, str, re.Pattern[str] | None]] = [
+    rules: list[tuple[str, str, str, str, int, re.Pattern[str] | None]] = [
         (
             "T1027",
-            "Obfuskasi & Penyembunyian Kode",
-            "Penyerang memecah string perintah ('ht'+'tp', 'Down'+'load', 'Amsi'+'Utils', $IFS, atau Base64) untuk mengelabui deteksi signature standar.",
-            "String concatenation / encoding terdeteksi & berhasil didekode otomatis",
-            None,  # checked via was_obfuscated
+            "Obfuskasi & Multi-Layer Encoding",
+            "Penyerang menyamarkan perintah memakai obfuskasi string/encoding berlapis untuk mengelabui deteksi signature sederhana.",
+            ", ".join(decoding_layers[:4]) or "String concatenation / encoding",
+            20,
+            None,
         ),
         (
             "T1562.001",
-            "AMSI / Defense Evasion (Melumpuhkan Proteksi)",
-            "Mencoba mematikan mekanisme inspeksi antivirus/AMSI atau menghentikan proteksi keamanan agar payload berbahaya bisa berjalan bebas.",
+            "AMSI / Defense Evasion & Anti-Tamper",
+            "Mencoba mematikan proteksi antivirus/AMSI, menghentikan service keamanan Guardian SOC, atau menghapus crontab proteksi.",
             "AmsiUtils / amsiInitFailed / Anti-Tamper",
-            re.compile(r"AmsiUtils|amsiInitFailed|Set-MpPreference|pkill[^\n]{0,60}guardian|crontab\s+-r", re.IGNORECASE),
+            30,
+            re.compile(r"AmsiUtils|amsiInitFailed|Set-MpPreference|pkill[^\n]{0,60}(?:guardian|soc_web|fail2ban)|systemctl[^\n]{0,60}stop[^\n]{0,60}guardian|crontab\s+-r", re.IGNORECASE),
+        ),
+        (
+            "T1190",
+            "Eksploitasi Web / React2Shell / Node2Shell / Log4Shell",
+            "Memanfaatkan celah deserialisasi/prototype pollution/RCE pada aplikasi web (Next.js RSC, Node.js, Java/Spring, PHP).",
+            "__proto__ / constructor.prototype / next-action / jndi / child_process",
+            35,
+            re.compile(r"__proto__|constructor\.prototype|next-action|\$\{jndi:|process\.mainModule|vm\.runInThisContext|child_process", re.IGNORECASE),
         ),
         (
             "T1105",
             "Unduh Payload Tahap Lanjutan (Downloader)",
-            "Menghubungi server penyerang untuk mengunduh file/skrip/shellcode tahap kedua ke memori atau folder temp.",
-            ", ".join(u["filename"] for u in urls if u["filename"] != "-") or "DownloadFile / DownloadString / curl / wget",
-            re.compile(r"DownloadFile|DownloadString|DownloadData|WebClient|Invoke-WebRequest|\b(?:curl|wget)\b[^\n]{0,120}https?://|file_get_contents\s*\(\s*['\"]https?://", re.IGNORECASE),
+            "Menghubungi server penyerang untuk mengunduh file/skrip/shellcode tahap kedua ke memori atau direktori sementara.",
+            ", ".join(u["filename"] for u in urls if u["filename"] != "-") or "DownloadFile / curl / wget / urllib",
+            25,
+            re.compile(r"DownloadFile|DownloadString|DownloadData|WebClient|Invoke-WebRequest|\b(?:curl|wget)\b[^\n]{0,160}https?://|file_get_contents\s*\(\s*['\"]https?://|urllib[^\n]{0,80}urlopen", re.IGNORECASE),
         ),
         (
             "T1620",
             "In-Memory / Fileless Execution & Reflection",
-            "Mengompilasi kode (C# Add-Type) atau memuat shellcode/skrip langsung di RAM tanpa menyentuh disk (fileless) memakai refleksi method.",
-            "Add-Type / Reflection GetMethods() / DownloadData / memfd / eval / curl|bash",
-            re.compile(r"Add-Type|GetMethods\(\)|DownloadData|Invoke-Expression|\bIEX\b|\|\s*(?:ba|da|z)?sh\b|eval\s*\(\s*(?:base64_decode|gzinflate)|memfd:", re.IGNORECASE),
+            "Mengompilasi kode (C# Add-Type), mengeksekusi pipe-to-shell, atau memuat shellcode langsung di RAM tanpa file di disk.",
+            "Add-Type / Reflection / DownloadData / curl|bash / eval(gzinflate/b64) / memfd",
+            30,
+            re.compile(r"Add-Type|GetMethods\(\)|DownloadData|Invoke-Expression|\bIEX\b|\|\s*(?:sudo\s+)?(?:ba|da|z)?sh\b|eval\s*\(\s*(?:@?\s*)?(?:base64_decode|gzinflate|gzuncompress|str_rot13)|memfd:|GzipStream|DeflateStream", re.IGNORECASE),
         ),
         (
             "T1059",
-            "Eksekusi Binary / Reverse Shell",
-            "Menjalankan executable yang baru diunduh atau membuka sesi shell interaktif jarak jauh ke server penyerang.",
-            "Process::Start / Reverse Shell / Command Execution",
-            re.compile(r"Process\]::Start|/dev/(?:tcp|udp)/|\b(?:ba)?sh\s+-i|nc(?:at)?\b[^\n]{0,60}-e|chmod\s+\+x|child_process", re.IGNORECASE),
+            "Eksekusi Binary / Reverse Shell (Termasuk TLS)",
+            "Menjalankan executable/implant baru atau membuka sesi reverse shell (TCP mentah, Python/Perl/PHP socket, atau OpenSSL TLS).",
+            "Process::Start / /dev/tcp / openssl s_client / nc -e / pty.spawn",
+            30,
+            re.compile(r"Process\]::Start|/dev/(?:tcp|udp)/|\b(?:ba)?sh\s+-i|nc(?:at)?\b[^\n]{0,60}-e|openssl\s+s_client[^\n]{0,80}-connect|socat\b[^\n]{0,60}(?:exec:|OPENSSL:)|pty\.spawn|chmod\s+\+x", re.IGNORECASE),
         ),
         (
             "T1071.004",
             "DNS Exfiltration / C2 Callback",
-            "Mengirim sinyal status keberhasilan atau pesan error eksekusi keluar melalui query DNS (subdomain dinamis) langsung ke server DNS penyerang.",
+            "Mengirim status eksekusi atau data curian keluar lewat query DNS (subdomain dinamis) langsung ke server DNS penyerang.",
             ", ".join(d["defanged"] for d in domains[:2]) or "nslookup / dig ke IP DNS asing",
+            25,
             re.compile(r"\b(?:nslookup|dig)\b[^\n]{0,160}\d{1,3}(?:\.\d{1,3}){3}", re.IGNORECASE),
         ),
         (
             "T1003",
-            "Memory Dump / Pencurian Kredensial",
-            "Mencoba membaca memori proses atau file rahasia (.env / /proc/*/environ / heapdump) untuk mencuri token & password.",
-            "gcore / /proc/*/mem / /proc/*/environ / heapdump",
-            re.compile(r"\bgcore\b|/proc/(?:\d+|\*)/(?:mem|environ)|/actuator/heapdump|/debug/pprof/heap", re.IGNORECASE),
+            "Memory Dump / Cloud SSRF & Pencurian Rahasia",
+            "Mencoba menyedot memori proses, kredensial .env/SSH, metadata cloud (169.254.169.254), atau Docker socket.",
+            "gcore / /proc/*/environ / heapdump / 169.254.169.254 / docker.sock",
+            30,
+            re.compile(r"\bgcore\b|/proc/(?:\d+|\*)/(?:mem|environ)|/actuator/heapdump|/debug/pprof/heap|169\.254\.169\.254|/var/run/docker\.sock|id_ed25519|id_rsa", re.IGNORECASE),
         ),
         (
-            "T1497",
-            "Keep-Alive / Hold Process di Memori",
-            "Menahan proses tetap hidup di memori dalam waktu lama (mis. Start-Sleep 3600 detik) agar shellcode/implant di RAM tetap aktif.",
-            "Start-Sleep / background hold",
-            re.compile(r"Start-Sleep\s+(?:-Seconds\s+)?\d{3,}|nohup\b", re.IGNORECASE),
+            "T1486",
+            "Ransomware / Enkripsi Massal / Penghancuran Backup",
+            "Terindikasi perintah enkripsi massal file atau penghapusan shadow copy/backup sistem.",
+            "openssl enc / gpg -c / vssadmin delete / shred",
+            40,
+            re.compile(r"openssl\s+enc\s+-aes|vssadmin\s+delete\s+shadows|wbadmin\s+delete|\bshred\s+-u\b", re.IGNORECASE),
+        ),
+        (
+            "T1496",
+            "Crypto-Miner / Pembajakan CPU",
+            "Menjalankan penambang kripto ilegal atau menghubungi pool stratum.",
+            "xmrig / stratum+tcp",
+            30,
+            re.compile(r"\b(?:xmrig|kdevtmpfsi|kinsing|minerd)\b|stratum\+(?:tcp|ssl)://", re.IGNORECASE),
+        ),
+        (
+            "T1543",
+            "Penanaman Persistence / Keep-Alive",
+            "Menanam akses permanen (crontab, authorized_keys, LD_PRELOAD, systemd) atau menahan implant hidup di memori (Start-Sleep).",
+            "crontab / authorized_keys / ld.so.preload / Start-Sleep",
+            20,
+            re.compile(r"authorized_keys|/etc/ld\.so\.preload|crontab\b(?!\s+-l)|Start-Sleep\s+(?:-Seconds\s+)?\d{3,}", re.IGNORECASE),
         ),
     ]
 
-    for mitre_id, name, desc, evidence, pat in rules:
-        if pat is None:
-            if was_obfuscated:
-                intent_steps.append({"mitre_id": mitre_id, "technique": name, "explanation": desc, "evidence": evidence})
-        elif pat.search(combined):
+    risk_score = 0
+    for mitre_id, name, desc, evidence, weight, pat in rules:
+        matched = was_obfuscated if pat is None else bool(pat.search(combined))
+        if matched:
             intent_steps.append({"mitre_id": mitre_id, "technique": name, "explanation": desc, "evidence": evidence})
+            risk_score += weight
 
-    # Plain-language summary sentence
+    if any((i.get("threat_intel") or {}).get("matched") for i in ips) or any((d.get("threat_intel") or {}).get("matched") for d in domains):
+        risk_score += 25
+    risk_score = min(100, risk_score)
+    risk_level = "KRITIS" if risk_score >= 65 else ("TINGGI" if risk_score >= 40 else ("SEDANG" if risk_score >= 20 else "RENDAH"))
+
     if intent_steps:
         url_note = f" (target unduhan: {', '.join(u['filename'] for u in urls if u['filename']!='-')})" if any(u["filename"] != "-" for u in urls) else ""
         c2_note = f" dengan C2/DNS ke {', '.join(i['defanged'] for i in ips[:2])}" if ips else ""
-        summary = f"Teridentifikasi {len(intent_steps)} teknik serangan aktif{url_note}{c2_note}."
+        summary = f"Skor Risiko {risk_score}/100 ({risk_level}) — teridentifikasi {len(intent_steps)} teknik serangan aktif{url_note}{c2_note}."
     else:
-        summary = "Tidak ditemukan pola stager/obfuskasi khusus pada teks perintah."
+        summary = "Skor Risiko 0/100 (RENDAH) — tidak ditemukan pola stager/obfuskasi khusus pada teks perintah."
 
     return {
         "was_obfuscated": was_obfuscated,
+        "decoding_layers": decoding_layers,
+        "risk_score": risk_score,
+        "risk_level": risk_level,
         "summary": summary,
         "deobfuscated": redact_secrets(deobf)[:4000],
-        "decoded_base64": decoded_b64[:5],
+        "decoded_base64": decoded_b64[:8],
         "urls": urls[:15],
         "ips": ips[:15],
         "domains": domains[:15],

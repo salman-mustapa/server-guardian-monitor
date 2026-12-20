@@ -1841,11 +1841,17 @@ function renderPayloadAnalysisTables(pa){
     ...paths.map(p => `<tr><td><span class="tag tag-NEUTRAL">File / Path</span></td><td class="mono" colspan="2">${esc(p)}</td><td>Target lokal</td></tr>`),
   ];
 
+  const layers = pa.decoding_layers || [];
+  const score = Number(pa.risk_score || 0);
+  const lvl = pa.risk_level || "RENDAH";
+  const lvlCls = score >= 65 ? "tag-CRITICAL" : (score >= 40 ? "tag-HIGH" : (score >= 20 ? "tag-MEDIUM" : "tag-OK"));
+
   return `
     <table class="kv"><tbody>
-      <tr><th>Ringkasan Analisa</th><td><b>${esc(pa.summary || "-")}</b> ${pa.was_obfuscated ? `<span class="tag tag-HIGH" style="margin-left:6px">Terobfuskasi → Didekode</span>` : ""}</td></tr>
+      <tr><th>Skor Risiko &amp; Ringkasan</th><td><span class="tag ${lvlCls} mono">${score}/100 (${esc(lvl)})</span> &nbsp;<b>${esc(pa.summary || "-")}</b></td></tr>
+      ${layers.length ? `<tr><th>Lapisan Obfuskasi Dikupas</th><td>${layers.map(l => `<span class="tag tag-SIM" style="margin:0 4px 4px 0">${esc(l)}</span>`).join("")}</td></tr>` : ""}
       <tr><th>Perintah Bersih (De-obfuscated)</th><td class="mono" style="white-space:pre-wrap;word-break:break-all">${esc(pa.deobfuscated || "-")}</td></tr>
-      ${b64s.length ? `<tr><th>Base64 Terdekode</th><td class="mono" style="white-space:pre-wrap">${b64s.map(b => `[${esc(b.method)}] ${esc(b.decoded)}`).join("\n")}</td></tr>` : ""}
+      ${b64s.length ? `<tr><th>Payload Terdekode (${b64s.length} blok)</th><td class="mono" style="white-space:pre-wrap">${b64s.map(b => `[${esc(b.method)}]\n${esc(b.decoded)}`).join("\n\n")}</td></tr>` : ""}
     </tbody></table>
     ${steps.length ? `
     <div class="sub-hdr" style="border-top:1px solid var(--line)"><span>Uraian Tujuan &amp; Teknik Penyerang (${steps.length} tahapan)</span></div>

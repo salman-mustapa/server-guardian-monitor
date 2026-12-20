@@ -103,6 +103,7 @@ REVSHELL_PATTERNS = [
     re.compile(r"python[23]?\s+-c\s+.*(?:pty\.spawn|socket\.socket).*connect", re.IGNORECASE),
     re.compile(r"socat\b.*exec:(?:/bin/)?(?:ba)?sh", re.IGNORECASE),
     re.compile(r"perl\s+-e\s+.*socket.*exec", re.IGNORECASE),
+    re.compile(r"(?:mkfifo|/bin/(?:ba)?sh)[^\n]{0,120}openssl\s+s_client[^\n]{0,80}-connect\s+\S+:\d+|openssl\s+s_client[^\n]{0,120}-connect\s+\S+:\d+[^\n]{0,120}(?:\||/bin/(?:ba)?sh|mkfifo)", re.IGNORECASE),
 ]
 
 # Anti-Tamper / Self-Defense: detects malware trying to kill/wipe Guardian SOC or security crons
@@ -119,6 +120,7 @@ DROPPER_PATTERNS = [
     re.compile(r"\b(?:curl|wget)\b[^\n]{0,220}\|\s*(?:sudo\s+)?(?:ba|da|z)?sh\b", re.IGNORECASE),
     re.compile(r"\b(?:curl|wget)\b[^\n]{0,220}(?:-o|-O)\s*/(?:tmp|dev/shm|var/tmp)/\S+[^\n]{0,120}(?:chmod\s+\+x|&&|\|\||;)", re.IGNORECASE),
     re.compile(r"\bbase64\s+(?:-d|--decode)\b[^\n]{0,120}\|\s*(?:ba|da|z)?sh\b", re.IGNORECASE),
+    re.compile(r"\b(?:xxd\s+-r(?:\s+-p)?|rev)\b[^\n]{0,120}\|\s*(?:base64\s+(?:-d|--decode)\s*\|\s*)?(?:ba|da|z)?sh\b", re.IGNORECASE),
     re.compile(r"\bpython[23]?\s+-c\s+[^\n]{0,260}(?:urllib|requests|http\.client)[^\n]{0,160}(?:exec|eval|system|popen)", re.IGNORECASE),
     re.compile(r"\bphp\s+-r\s+[^\n]{0,260}(?:file_get_contents|curl_exec)[^\n]{0,160}(?:eval|system|exec)", re.IGNORECASE),
     # PowerShell / Windows-style obfuscated download-and-execute & AMSI bypass stagers
@@ -156,24 +158,16 @@ SAFE_DNS_RESOLVERS = {
 
 def deobfuscate_command(text: str) -> str:
     """
-    Normalize common attacker obfuscation before pattern matching:
-    - URL decoding (%20, %27, etc.)
-    - String concatenation ('ht' + 'tp://', 'Down' + 'load' + 'File', 'Amsi' + 'Utils')
-    - Empty quote splitting (c''url, w""get) and $IFS whitespace tricks
+    Multi-layer de-obfuscator shared with Guardian SOC DFIR engine:
+    Handles double URL-decode, string concat (+ / .), $IFS, backtick, caret, backslash-split,
+    Hex (\\xHH / xxd / fromhex), Octal ($'\\ooo'), Unicode (\\uXXXX), chr()/fromCharCode/[char],
+    PS -f format, ROT13, rev/strrev, and recursive Base64 + Gzip/Zlib decompression!
     """
-    s = urllib.parse.unquote(text)
-    # Collapse PowerShell/JS/PHP string concat: 'a' + 'b', "a"+"b", 'a'.'b'
-    prev = None
-    while prev != s:
-        prev = s
-        s = re.sub(r"'\s*\+\s*'", "", s)
-        s = re.sub(r'"\s*\+\s*"', "", s)
-        s = re.sub(r"'\s*\.\s*'", "", s)
-        s = re.sub(r'""|\'\'', "", s)
-    s = s.replace("${IFS}", " ").replace("$IFS", " ")
-    # Collapse PowerShell backtick obfuscation like Down`load`File
-    s = re.sub(r"(?<=[A-Za-z])`(?=[A-Za-z])", "", s)
-    return s
+    deobf, decoded_blocks, _, _ = soc_engine.deobfuscate_payload(text)
+    if decoded_blocks:
+        extra = " ".join(b.get("decoded", "") for b in decoded_blocks)
+        return f"{deobf} {extra}"
+    return deobf
 
 
 WEB_PARENT_COMMS = {
