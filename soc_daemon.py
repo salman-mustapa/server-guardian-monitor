@@ -24,6 +24,7 @@ import os
 import re
 import select
 import struct
+import subprocess
 import threading
 import time
 from collections import defaultdict, deque
@@ -99,6 +100,12 @@ LATERAL_WHITELIST_COMMS = {
     "firefox",
     "code",
     "node",
+    "php-fpm",
+    "uvicorn",
+    "gunicorn",
+    "java",
+    "beam.smp",
+    "go-whatsapp-web",
 }
 
 CONTAINER_ESCAPE_PATTERNS = [
@@ -241,8 +248,8 @@ def detect_lateral_movement_from_ss(ss_output: str) -> list[dict[str, Any]]:
             continue
         r_port = int(r_port_s)
 
-        # Only care about internal/LAN/Docker lateral targets (10.x, 172.16-31.x, 192.168.x)
-        if not r_ip_clean.startswith(("10.", "172.", "192.168.")):
+        # Only care about internal/LAN/Docker lateral targets (skip DNS port 53)
+        if r_port == 53 or not r_ip_clean.startswith(("10.", "172.", "192.168.")):
             continue
         m_proc = re.search(r'\(\("([^"]+)",pid=(\d+)', proc_col)
         if not m_proc:
@@ -262,7 +269,8 @@ def detect_lateral_movement_from_ss(ss_output: str) -> list[dict[str, Any]]:
 
     findings: list[dict[str, Any]] = []
     for pid, info in by_pid.items():
-        if len(info["targets"]) >= 4 or len(info["sens_ports"]) >= 3:
+        # True-positive filter: require >= 4 internal targets WITH at least 1 sensitive port, OR >= 3 sensitive ports
+        if (len(info["targets"]) >= 4 and len(info["sens_ports"]) >= 1) or len(info["sens_ports"]) >= 3:
             findings.append(
                 {
                     "pid": pid,
@@ -524,13 +532,60 @@ class GuardianRealtimeDaemon:
         self._send_telegram(f"{msg}\n\n{sw.DIVIDER}\n{soc_engine.format_storyline_telegram_footer(rec)}")
 
     def _loop_lateral_and_escape(self) -> None:
+        self._snapshot_crontab_baseline()
+        tick = 0
         while not self._stop.is_set():
             try:
                 self._sweep_lateral_and_escape()
+                if tick % 2 == 0:
+                    self._check_crontab_self_defense()
                 self.status["last_lateral_sweep"] = soc_engine.now_iso()
             except Exception:
                 pass
+            tick += 1
             self._stop.wait(15.0)
+
+    def _snapshot_crontab_baseline(self) -> None:
+        cron = monitor._run_cmd(["crontab", "-l"], timeout=5)
+        if "run-security-watcher.sh" in cron:
+            bp = soc_engine.BASE_DIR / ".crontab.baseline"
+            try:
+                bp.write_text(cron.rstrip() + "\n", encoding="utf-8")
+                os.chmod(bp, 0o600)
+            except OSError:
+                pass
+
+    def _check_crontab_self_defense(self) -> None:
+        """Mutual Anti-Tamper: if malware wipes security crontab, auto-restore from baseline & alert!"""
+        bp = soc_engine.BASE_DIR / ".crontab.baseline"
+        if not bp.is_file():
+            self._snapshot_crontab_baseline()
+            return
+        curr = monitor._run_cmd(["crontab", "-l"], timeout=5)
+        if "run-security-watcher.sh" in curr:
+            return
+        if self._on_cooldown("anti_tamper_cron", seconds=300.0):
+            return
+
+        restored = False
+        if self.cfg.get("auto_mitigate", True):
+            try:
+                res = subprocess.run(["crontab", str(bp)], capture_output=True, text=True, timeout=6, check=False)
+                restored = res.returncode == 0
+            except Exception:
+                restored = False
+        action = "CRONTAB AUTO-RESTORED ✅" if restored else "Gagal restore crontab otomatis — cek segera!"
+        rec = soc_engine.record_incident(
+            self.store,
+            severity="CRITICAL",
+            category="ANTI-TAMPER / SELF-DEFENSE",
+            title="Self-Defense: Cron keamanan dihapus & dipulihkan otomatis",
+            mitigation_status=action,
+            cmdline="crontab -l (run-security-watcher.sh hilang)",
+            reason="Jadwal cron Guardian SOC hilang dari crontab (indikasi percobaan melumpuhkan proteksi).",
+        )
+        header = sw.soc_header("🛡️" if restored else "🆘", "CRITICAL · ANTI-TAMPER", "SELF-DEFENSE: CRON KEAMANAN DIHAPUS!", self.cfg["hostname"])
+        self._send_telegram("\n".join(header + [f"🔍 Jadwal <code>run-security-watcher.sh</code> hilang dari crontab.", f"🛡️ <b>Tindakan:</b> {html.escape(action)}", "", sw.DIVIDER, soc_engine.format_storyline_telegram_footer(rec)]))
 
     def _sweep_lateral_and_escape(self) -> None:
         # 1. Internal port scan / pivoting sweep

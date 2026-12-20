@@ -1,72 +1,81 @@
-# Server Guardian Monitor & Active SOC Kit
+# Guardian SOC & Server Monitor
 
-Monitoring + Pertahanan Aktif (Red/Blue/Purple Team) berbasis Python 3 stdlib (**< 25 MB RAM**, tanpa dependency eksternal, tanpa AI) yang berjalan otomatis 24/7 via `cron`.
+Lightweight, zero-dependency (Python 3 stdlib + SQLite) **Active EDR, DFIR Storyline Console, Anti-Ransomware, Anti-Lateral Movement, and Server Guardian** built for Linux & Docker servers (~17 MiB RAM, **0 extra Docker containers**).
 
-## 🚀 1-Click Setup di Server Baru (Interaktif)
-Cukup salin / clone folder ini ke server Ubuntu/Debian baru, lalu jalankan:
+## Key Capabilities
+
+### 1. Real-Time Kernel Defense & Anti-Ransomware (`soc_daemon.py`)
+- **Kernel `inotify` (< 50 ms latency, 0% idle CPU):** Instantly catches and quarantines (`chmod 000`) dropped webshells, double-extension payloads (`.php.xlsx`), disguised executables/polyglots, and Node2Shell/PHP RCE droppers in `/tmp`, `/dev/shm`, `/var/tmp`, and `/var/www`.
+- **Anti-Ransomware Canary Honeypot + Mass-Encrypt Burst Brake:** Watches hidden decoy files (`.00_aaa_guardian_canary.*`) and rapid ransomware extension bursts (`.locked`, `.enc`, `.crypt`, etc.) to trigger immediate `SIGSTOP → DFIR → SIGKILL` and single-container pause.
+- **Anti-Lateral Movement & Container Escape Guard:** Detects internal network/port scanning (SSH, DBs, Redis, RouterOS API, Docker API) and container escape attempts (`nsenter`, `unshare`, raw `docker.sock` abuse).
+- **Optional Kernel `auditd` Integration (`setup-auditd-soc.sh`):** Captures sub-second (`< 0.1 s`) hit-and-run AI commands that terminate before periodic polling.
+
+### 2. Live DFIR (`SIGSTOP → Capture → SIGKILL`) & Storyline Engine (`soc_engine.py`)
+- Freezes malicious processes in RAM (`SIGSTOP`) before termination so volatile evidence is preserved:
+  - Full **Process Lineage Tree** (ancestry + children)
+  - Binary path, **SHA-256 hash**, and automatic rescue of `(deleted)` / `memfd:` in-RAM binaries
+  - Open file descriptors (`fd`), suspicious memory maps (`maps`), working directory (`cwd`), and active sockets
+  - Correlated `±2 min` logs from Nginx, Docker, and kernel `auditd`
+  - **MITRE ATT&CK** technique tagging (`T1059`, `T1486`, `T1021`, `T1505.003`, `T1071`, `T1562.001`, etc.)
+- **Host Anti-Lockout Guarantee:** Containment operates strictly on the single offending non-protected Docker container (`docker pause`). Host networking, Tailscale, SSH, DNS, and core database/management containers are **never** locked down automatically.
+
+### 3. Anti-Tamper Self-Defense (`security_watcher.py` + `soc_daemon.py` + `harden-self-defense.sh`)
+- **Active Anti-Tamper Auto-Kill:** Immediately kills processes attempting `pkill guardian-soc`, `systemctl stop guardian-soc`, `crontab -r`, or `rm -rf server-guardian-monitor`.
+- **Mutual Watchdog Auto-Resurrection:** Cron automatically resurrects `guardian-soc.service` if stopped; the real-time daemon automatically restores the security crontab from `.crontab.baseline` if wiped.
+- **Self-FIM:** Continuously verifies SHA-256 integrity of Guardian SOC's own defense scripts and systemd unit.
+- **Optional Kernel Immutable Lock:** `sudo bash harden-self-defense.sh lock` applies `chattr +i` to all core defense scripts (reversible via `unlock`).
+
+### 4. Local Public Threat Intelligence (~31,000+ Active IOCs)
+Auto-synced daily with zero API keys required (stored locally in SQLite WAL, `< 5 MB`):
+- **IPs:** CINS Army Active Attackers, Proofpoint Emerging Threats Compromised IPs, Abuse.ch Feodo Tracker Botnet C2
+- **CIDR Ranges:** Spamhaus DROP (1,700+ hijacked/botnet ranges covering millions of IPs)
+- **Malicious Domains:** Abuse.ch URLhaus Online Malware Domains, Phishing Army Blocklist
+- Plus cached GeoIP / ISP / ASN & Reverse DNS attribution.
+
+### 5. Guardian SOC Light-Mode Web Console (`soc_web.py` + `soc_ui.html`)
+- Pure Python 3 `ThreadingHTTPServer`, **PBKDF2-HMAC-SHA256** login auth, `HttpOnly`/`SameSite=Strict` signed cookies, CSRF protection, and login rate limiting.
+- **Interactive Pannable & Draggable Storyline Correlation Graph** (expand/collapse nodes, click any node for data-by-data forensic inspection, open full-screen in a new tab).
+- **Slide-Over Tabbed Inspector Sidebar** for Incidents, Live Container Logs, and Quarantine Previews.
+- **Per-Page Live Search + Pagination (`5 / 10 / 25 / 50`)** across all tables.
+
+### 6. Server Health, Encrypted Telegram Backups & Durable Alert Delivery (`monitor.py` + `backup_to_telegram.py`)
+- Independent OR-logic alerts for CPU, RAM, Swap, Disk, Docker health, and SSH brute-force/foreign login.
+- **Zero Missed Alerts:** Automatic 3x Telegram retry with `429 retry_after` handling, HTML-to-plain fallback, and persistent local retry queue (`pending_alerts`).
+- Nightly AES-256 encrypted, chunked offsite backup to Telegram.
+
+---
+
+## Quick Start
+
 ```bash
+git clone https://github.com/salman-mustapa/server-guardian-monitor.git
+cd server-guardian-monitor
+
+# 1. Interactive setup (Telegram Bot Token, Chat ID, crons, baseline)
 bash install.sh
+
+# 2. Initialize Guardian SOC Web Login (credentials stored in .env chmod 600)
+python3 soc_web.py --set-password 'YourStrongPasswordHere'
+
+# 3. Start Guardian SOC Web + Real-Time Kernel Daemon (LAN/Tailscale port 8099)
+python3 soc_web.py --with-daemon
+
+# 4. (Optional) Enable kernel auditd (<0.1s hit-and-run command capture)
+sudo bash setup-auditd-soc.sh
+
+# 5. (Optional) Lock core defense scripts with chattr +i (Anti-Tamper)
+sudo bash harden-self-defense.sh lock
 ```
-Installer akan meminta inputan (Nama Server, Token Bot Telegram, Chat ID, CIDR terpercaya, Auto-Mitigasi, Healthchecks.io, Fail2Ban), langsung memasang semua jadwal `cron`, inisialisasi baseline, menjalankan 22 unit test keamanan, dan mengetes pengiriman live ke Telegram Anda!
 
-## Fitur
-1. **Alert Resource >= 90% (Independen / OR) + Analisa Penyebab**
-   - **Salah satu saja mencapai >= 90% langsung melapor** (tidak menunggu semua penuh):
-     - **CPU >= 90%** → Top 5 proses CPU + Top 5 Docker Container CPU + analisa beban.
-     - **RAM >= 90%** → Top 5 proses RAM + Top 5 Docker Container RAM + analisa tekanan memori.
-     - **Swap >= 90%** → Top 5 proses RAM + Top 5 Docker Container RAM + peringatan thrashing/OOM.
-     - **Disk `/` atau `/home` >= 90%** → Top 5 folder terbesar di partisi terkait + ringkasan storage Docker.
-   - Menggunakan cooldown 15 menit agar tidak spam, dan mengirim notifikasi **RECOVERED** saat resource turun kembali di bawah 80%.
-2. **Monitor Kesehatan Container Docker**
-   - Melapor otomatis jika ada container Docker yang masuk status `unhealthy` atau `restarting`, serta mengirim notifikasi recovery saat kembali sehat.
-3. **Deteksi SSH Brute-Force, Fail2Ban Auto-Ban & Login IP Asing**
-   - Membaca `/var/log/auth.log` secara inkremental (tahan rotasi log).
-   - **Fail2Ban Auto-Ban** (`setup-fail2ban.sh`) memblokir otomatis IP brute-force di firewall (Tailscale di-whitelist) + notif Telegram.
-   - **Alert CRITICAL (tanpa cooldown)**: Jika terjadi **login SSH berhasil** setelah percobaan gagal / gelombang brute-force, atau login dari luar jaringan Tailscale.
-4. **Active SOC Watcher & Auto-Mitigation (`security_watcher.py`)**
-   - **AUTO-KILL (`SIGKILL`) + AUTO-PAUSE Container:** Reverse shell, crypto-miner, obfuscated download-and-execute stager (`curl|bash`, `c''url`, PowerShell `'Down'+'load'+'File'`, `'Amsi'+'Utils'`), DNS tunneling/callback exfiltration (`nslookup/dig @<foreign_ip>`), dan binary ilegal di `/tmp`, `/dev/shm`, `memfd:`.
-   - **AUTO-KARANTINA (`chmod 000` reversibel):** Double-extension (`.php.xlsx`, `.xlsx.php`), ekstensi terlarang (`.exe/.bat/.asp/.aspx/.jsp/.ps1`), magic-byte palsu (`<?php`/EXE/ELF di dalam `.xlsx/.jpg`), dan signature webshell/Node2Shell.
-   - **Deteksi Serangan Web & PrivEsc & FIM:** SQLi/React2Shell/Node2Shell di log web, container Docker asing berisiko tinggi (auto-pause), sudo abuse, dan perubahan integritas (`authorized_keys`, `crontab`, `.bashrc`, `/etc/passwd`).
-5. **Notifikasi `@reboot` Otomatis + External Heartbeat (Healthchecks.io)**
-   - Mengirim laporan ~45 detik pasca reboot/mati lampu + ping Healthchecks.io tiap 1 menit.
-6. **Offsite Backup Terenkripsi AES-256 ke Telegram (`03:45 WITA`) + Weekly Digest (`Senin 08:00 WITA`)**
-   - Enkripsi AES-256-CBC + PBKDF2 + auto-split 45 MB tanpa menghapus backup lokal (rotasi 7 hari / 8→1 tetap aman). Panduan dekripsi: [`/DATA/AppData/_backups/RESTORE-TELEGRAM.md`](file:///DATA/AppData/_backups/RESTORE-TELEGRAM.md).
+## Verification & Tests
 
-## Cara Aktivasi Manual (Alternatif selain `bash install.sh`)
-1. Buat bot di `@BotFather`, lalu buka chat bot tersebut dan tekan **Start** (`/start`).
-2. Salin `.env.example` menjadi `.env` (`chmod 600`) dan isi `TELEGRAM_BOT_TOKEN` & `TELEGRAM_CHAT_ID`.
-3. Uji kirim pesan ke Telegram:
-   ```bash
-   python3 monitor.py --test-telegram
-   ```
+```bash
+python3 -m unittest discover -s . -p 'test_*.py' -v
+```
 
-## Cara Dekripsi Backup Telegram (AES-256)
-- **Config (`*.tar.gz.enc`):**
-  ```bash
-  openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in server-config-YYYY-MM-DD.tar.gz.enc -out server-config.tar.gz
-  tar -xzf server-config.tar.gz
-  ```
-- **Database Multi-Part (`*.tar.enc.part*`):**
-  ```bash
-  cat server-db-YYYY-MM-DD.tar.enc.part* > server-db.tar.enc
-  openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in server-db.tar.enc -out server-db.tar
-  tar -xf server-db.tar
-  ```
+## Security & Privacy
+- Never commit `.env`, `soc_incidents.db`, `incidents/`, `quarantine/`, `.soc-initial-login`, or `.crontab.baseline` (all excluded in `.gitignore`).
+- Bind/access the Web SOC console on trusted LAN or Tailscale mesh networks only.
 
-## Perintah Berguna
-- Cek status live tanpa kirim Telegram:
-  ```bash
-  python3 monitor.py --status
-  ```
-- Simulasi alert Resource/SSH (`cpu`, `ram`, `disk`, `docker`, `bruteforce`, `compromise`, `foreign_ssh`, `backup_fail`, `weekly`, `reboot`, `all`):
-  ```bash
-  python3 monitor.py --simulate cpu --send
-  ```
-- Simulasi alert SOC (`revshell`, `dropper`, `webshell`, `c2_net`, `web_attack`, `docker_rogue`, `privesc`, `fim`, `all`):
-  ```bash
-  python3 security_watcher.py --simulate all --send
-  ```
-- Jalankan seluruh unit test Red/Blue/Purple Team:
-  ```bash
-  python3 -m unittest discover -v
-  ```
+## License
+MIT License — see [LICENSE](LICENSE).

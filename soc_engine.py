@@ -69,6 +69,7 @@ MITRE_CATALOG: dict[str, tuple[str, str]] = {
     "LATERAL MOVEMENT / INTERNAL SCAN": ("T1021", "Remote Services / Internal Pivoting"),
     "CONTAINER ESCAPE / SECRET HARVEST": ("T1611", "Escape to Host / Credential Dumping"),
     "KERNEL AUDITD HIT-AND-RUN": ("T1059", "Rapid Short-Lived Execution (auditd)"),
+    "ANTI-TAMPER / SELF-DEFENSE": ("T1562.001", "Impair Defenses: Disable or Modify Tools"),
 }
 
 SECRET_REDACT_PATTERNS: list[tuple[re.Pattern[str], str]] = [

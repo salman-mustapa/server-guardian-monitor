@@ -105,6 +105,15 @@ REVSHELL_PATTERNS = [
     re.compile(r"perl\s+-e\s+.*socket.*exec", re.IGNORECASE),
 ]
 
+# Anti-Tamper / Self-Defense: detects malware trying to kill/wipe Guardian SOC or security crons
+ANTI_TAMPER_PATTERNS = [
+    re.compile(r"\b(?:pkill|killall)\b[^\n]{0,120}(?:security_watcher|soc_web|soc_daemon|guardian-soc|fail2ban)", re.IGNORECASE),
+    re.compile(r"\bsystemctl\b[^\n]{0,80}\b(?:stop|disable|mask)\b[^\n]{0,80}(?:guardian-soc|auditd|fail2ban)", re.IGNORECASE),
+    re.compile(r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\b[^\n]{0,120}server-guardian-monitor", re.IGNORECASE),
+    re.compile(r"\bcrontab\s+-r\b", re.IGNORECASE),
+    re.compile(r"\bchattr\s+-i\b[^\n]{0,120}server-guardian-monitor", re.IGNORECASE),
+]
+
 DROPPER_PATTERNS = [
     # Linux curl/wget pipe-to-shell or download-and-exec stagers
     re.compile(r"\b(?:curl|wget)\b[^\n]{0,220}\|\s*(?:sudo\s+)?(?:ba|da|z)?sh\b", re.IGNORECASE),
@@ -829,6 +838,17 @@ def classify_process(proc: dict[str, Any], by_pid: dict[str, dict[str, Any]]) ->
     args = deobfuscate_command(raw_args)
     exe = proc.get("exe", "")
     comm = proc["comm"]
+
+    for pat in ANTI_TAMPER_PATTERNS:
+        if pat.search(args):
+            return {
+                "category": "ANTI-TAMPER / SELF-DEFENSE",
+                "severity": "CRITICAL",
+                "reason": "Percobaan melumpuhkan/menghapus sistem proteksi Guardian SOC atau cron keamanan!",
+                "auto_kill": True,
+                "proc": proc,
+                "parent": by_pid.get(proc["ppid"]),
+            }
 
     for pat in MINER_PATTERNS:
         if pat.search(args) or pat.search(exe):
@@ -1858,6 +1878,17 @@ def get_running_containers_map() -> dict[str, str]:
 def inspect_container_risk(name: str, image: str) -> list[str]:
     """Return high-risk indicators for a newly appeared Docker container."""
     risks: list[str] = []
+    for pat in ANTI_TAMPER_PATTERNS:
+        if pat.search(args):
+            return {
+                "category": "ANTI-TAMPER / SELF-DEFENSE",
+                "severity": "CRITICAL",
+                "reason": "Percobaan melumpuhkan/menghapus sistem proteksi Guardian SOC atau cron keamanan!",
+                "auto_kill": True,
+                "proc": proc,
+                "parent": by_pid.get(proc["ppid"]),
+            }
+
     for pat in MINER_PATTERNS:
         if pat.search(image) or pat.search(name):
             risks.append("image/nama crypto-miner")
@@ -2237,6 +2268,13 @@ def snapshot_persistence_hashes() -> dict[str, str]:
         ("profile", Path.home() / ".profile"),
         ("etc_passwd", Path("/etc/passwd")),
         ("etc_group", Path("/etc/group")),
+        # Self-Defense FIM: detect any tampering on Guardian SOC's own core defense files!
+        ("guardian_security_watcher", BASE_DIR / "security_watcher.py"),
+        ("guardian_soc_engine", BASE_DIR / "soc_engine.py"),
+        ("guardian_soc_daemon", BASE_DIR / "soc_daemon.py"),
+        ("guardian_soc_web", BASE_DIR / "soc_web.py"),
+        ("guardian_monitor", BASE_DIR / "monitor.py"),
+        ("guardian_service_unit", Path.home() / ".config" / "systemd" / "user" / "guardian-soc.service"),
     ]
     for label, path in targets:
         if path.is_file():
@@ -2317,6 +2355,64 @@ def check_persistence(cfg: dict[str, Any], state: dict[str, Any], dry_run: bool)
         mitigation_status="Alert Only (FIM)",
         cmdline=", ".join(changes[:5]),
         reason="Hash SHA-256 file persistence/sistem berubah dari baseline",
+    )
+    dispatch_alert(cfg, state, msg, dry_run=dry_run)
+    return [msg]
+
+
+def check_self_defense_watchdog(cfg: dict[str, Any], state: dict[str, Any], dry_run: bool) -> list[str]:
+    """Mutual Anti-Tamper Watchdog: auto-resurrect guardian-soc.service if stopped/killed by malware."""
+    unit_file = Path.home() / ".config" / "systemd" / "user" / "guardian-soc.service"
+    if not unit_file.is_file():
+        return []
+    st_out = monitor._run_cmd(["systemctl", "--user", "is-active", "guardian-soc.service"], timeout=5).strip()
+    if st_out == "active":
+        return []
+
+    now_ts = time.time()
+    last_alert = float(state.get("last_self_defense_alert", 0.0))
+    resurrected = False
+    if cfg.get("auto_mitigate", True) and not dry_run:
+        monitor._run_cmd(["systemctl", "--user", "start", "guardian-soc.service"], timeout=8)
+        time.sleep(1.0)
+        resurrected = (
+            monitor._run_cmd(["systemctl", "--user", "is-active", "guardian-soc.service"], timeout=5).strip()
+            == "active"
+        )
+    if now_ts - last_alert < 300:
+        return []
+    if not dry_run:
+        state["last_self_defense_alert"] = now_ts
+
+    action_txt = "AUTO-RESURRECTED (service dihidupkan ulang) ✅" if resurrected else f"Service mati ({st_out or 'inactive'}) — cek segera!"
+    lines = soc_header(
+        "🛡️" if resurrected else "🆘",
+        "CRITICAL · ANTI-TAMPER",
+        "SELF-DEFENSE: GUARDIAN SOC DIHENTIKAN!",
+        cfg["hostname"],
+    )
+    box = [
+        "Target   : guardian-soc.service",
+        f"Status   : {st_out or 'inactive'}",
+        f"Tindakan : {monitor.trunc(action_txt, 28)}",
+    ]
+    lines.extend(
+        [
+            "<pre>" + html.escape("\n".join(box)) + "</pre>",
+            "",
+            "🔍 <b>Indikasi:</b> Service real-time Guardian SOC (inotify/canary/web) berhenti mendadak (potensi upaya malware melumpuhkan proteksi).",
+        ]
+    )
+    msg = "\n".join(lines)
+    msg = _record_storyline_and_decorate(
+        msg,
+        dry_run=dry_run,
+        severity="CRITICAL",
+        category="ANTI-TAMPER / SELF-DEFENSE",
+        title="Self-Defense: guardian-soc.service sempat mati & dipulihkan",
+        mitigation_status=action_txt,
+        cmdline="systemctl --user start guardian-soc.service",
+        reason=f"guardian-soc.service terdeteksi '{st_out or 'inactive'}'; watchdog otomatis memulihkan proteksi.",
     )
     dispatch_alert(cfg, state, msg, dry_run=dry_run)
     return [msg]
@@ -2564,6 +2660,7 @@ def main() -> int:
     flush_pending_alerts(cfg, state, dry_run=args.dry_run)
 
     if args.mode in ("all", "fast"):
+        check_self_defense_watchdog(cfg, state, dry_run=args.dry_run)
         check_processes(cfg, state, dry_run=args.dry_run)
         check_network_c2(cfg, state, dry_run=args.dry_run)
         check_web_attacks(cfg, state, dry_run=args.dry_run)

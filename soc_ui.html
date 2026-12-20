@@ -374,10 +374,6 @@ table.log-tbl tr:hover td{background:var(--hover)}
           Threat intel
           <span id="cntIoc" class="nav-cnt">0</span>
         </button>
-        <button class="nav-btn" data-sec="simulate">
-          <svg class="ic" viewBox="0 0 24 24"><polygon points="6 4 20 12 6 20 6 4"/></svg>
-          Lab simulasi
-        </button>
         <button class="nav-btn" data-sec="audit">
           <svg class="ic" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/></svg>
           Log aktivitas
@@ -401,10 +397,6 @@ table.log-tbl tr:hover td{background:var(--hover)}
             <h2>Riwayat insiden &amp; storyline</h2>
             <p>Klik baris untuk membuka korelasi graph interaktif, forensik data-by-data, dan log di sidebar kanan.</p>
           </div>
-          <div style="display:flex;gap:8px;align-items:center">
-            <label class="chk"><input type="checkbox" id="showSim" checked onchange="setPage('incidents',1)"> Tampilkan simulasi</label>
-            <button class="btn" type="button" onclick="clearSimulations()">Hapus simulasi</button>
-          </div>
         </div>
 
         <div id="metricStrip" class="metrics"></div>
@@ -426,6 +418,7 @@ table.log-tbl tr:hover td{background:var(--hover)}
             <select id="catFilter" class="sel" onchange="setPage('incidents',1)">
               <option value="">Semua kategori</option>
               <option value="RANSOMWARE">Ransomware canary</option>
+              <option value="ANTI-TAMPER">Anti-tamper &amp; self-defense</option>
               <option value="LATERAL">Lateral movement</option>
               <option value="REVERSE SHELL">Reverse shell &amp; RCE</option>
               <option value="C2 OUTBOUND">Koneksi C2 &amp; port</option>
@@ -539,40 +532,7 @@ table.log-tbl tr:hover td{background:var(--hover)}
         </div>
       </section>
 
-      <!-- 5. LAB SIMULASI -->
-      <section id="sec-simulate" class="hidden">
-        <div class="page-head">
-          <div>
-            <h2>Lab simulasi terkendali</h2>
-            <p>Uji Storyline Graph, pembekuan RAM (SIGSTOP), dan notifikasi Telegram tanpa mengganggu layanan aktif.</p>
-          </div>
-          <label class="chk"><input type="checkbox" id="simTg" checked> Kirim juga ringkasan ke Telegram</label>
-        </div>
-        <div class="sheet">
-          <table class="data">
-            <thead><tr><th>Skenario uji</th><th>Cakupan korelasi &amp; mitigasi</th><th style="text-align:right">Aksi</th></tr></thead>
-            <tbody>
-              <tr>
-                <td><b>Reverse shell &amp; C2 outbound</b><div class="mono" style="color:var(--muted)">MITRE T1059 · T1071</div></td>
-                <td>Alur serangan IP penyerang → Nginx → php-fpm → sh → bash menuju C2 port 4444 lengkap dengan pohon proses dan log korelasi.</td>
-                <td style="text-align:right"><button class="btn btn-primary btn-sm" type="button" onclick="runSim('rce')">Jalankan</button></td>
-              </tr>
-              <tr>
-                <td><b>Anti-ransomware canary</b><div class="mono" style="color:var(--muted)">MITRE T1486</div></td>
-                <td>Modifikasi file umpan memicu pembekuan RAM (SIGSTOP), penyelamatan binary terhapus, dan pause 1 container pelaku saja.</td>
-                <td style="text-align:right"><button class="btn btn-primary btn-sm" type="button" onclick="runSim('ransomware')">Jalankan</button></td>
-              </tr>
-              <tr>
-                <td><b>Lateral movement internal</b><div class="mono" style="color:var(--muted)">MITRE T1021</div></td>
-                <td>Container web memindai port internal Mikrotik, Postgres, MariaDB, dan Redis lalu diisolasi aman tanpa memutus jaringan host.</td>
-                <td style="text-align:right"><button class="btn btn-primary btn-sm" type="button" onclick="runSim('lateral')">Jalankan</button></td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </section>
-
-      <!-- 6. LOG AKTIVITAS -->
+      <!-- 5. LOG AKTIVITAS -->
       <section id="sec-audit" class="hidden">
         <div class="page-head">
           <div>
@@ -739,7 +699,7 @@ document.querySelectorAll(".nav-btn").forEach(b => {
 function switchSection(sec){
   STATE.activeSec = sec;
   document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.sec === sec));
-  ["incidents","containers","quarantine","intel","simulate","audit"].forEach(id => {
+  ["incidents","containers","quarantine","intel","audit"].forEach(id => {
     document.getElementById("sec-" + id).classList.toggle("hidden", id !== sec);
   });
   const gs = document.getElementById("globalSearch");
@@ -848,7 +808,7 @@ function renderSection(sec){
 async function refreshAll(){
   const [ov, inc, cont] = await Promise.all([
     api("/api/overview"),
-    api("/api/incidents?sim=1"),
+    api("/api/incidents?sim=0"),
     api("/api/containment"),
   ]);
   STATE.csrf = ov.csrf || STATE.csrf;
@@ -892,6 +852,7 @@ function renderRail(ov){
   const rows = [
     ["Kernel inotify", d.inotify_active ? "on" : "off"],
     [`Canary (${(d.canary_dirs||[]).length} folder)`, (d.canary_dirs||[]).length > 0 ? "on" : "off"],
+    ["Anti-tamper watchdog", "on"],
     ["Threat intel feed", (s.threat_intel_iocs||0) > 0 ? "on" : "warn"],
     ["Kernel auditd", d.auditd_active ? "on" : "warn"],
     ["Host anti-lockout", "on"],
@@ -926,10 +887,10 @@ function renderTiSources(s){
 function renderMetrics(ov){
   const s = ov.stats || {};
   const arr = [
-    ["Insiden nyata", s.total_real ?? 0, `Simulasi: ${s.total_simulated ?? 0}`],
+    ["Total insiden", s.total_real ?? 0, `Kritis: ${s.critical ?? 0} · Tinggi: ${s.high ?? 0}`],
     ["Otomatis ditahan", s.auto_mitigated ?? 0, "Kill, pause, atau karantina"],
-    ["Perlu tinjauan", s.unresolved ?? 0, `Kritis: ${s.critical ?? 0} · Tinggi: ${s.high ?? 0}`],
-    ["Threat intel IOC", s.threat_intel_iocs ?? 0, `Sync: ${s.threat_intel_updated || "-"}`],
+    ["Perlu tinjauan", s.unresolved ?? 0, "Aktif belum ditandai selesai"],
+    ["Threat intel IOC", (s.threat_intel_iocs ?? 0).toLocaleString("id-ID"), `Sync: ${s.threat_intel_updated || "-"}`],
   ];
   document.getElementById("metricStrip").innerHTML = arr.map(([l,v,sub]) =>
     `<div class="metric"><div class="ml">${esc(l)}</div><div class="mv">${esc(v)}</div><div class="ms">${esc(sub)}</div></div>`
@@ -938,12 +899,11 @@ function renderMetrics(ov){
 
 function renderIncidents(){
   const q = (STATE.search.incidents || "").trim().toLowerCase();
-  const showSim = document.getElementById("showSim").checked;
   const cat = document.getElementById("catFilter").value.toUpperCase();
   const sev = STATE.sevFilter;
 
   const filtered = STATE.incidents.filter(r => {
-    if(!showSim && r.is_simulated) return false;
+    if(r.is_simulated) return false;
     if(sev && r.severity !== sev) return false;
     if(cat && !String(r.category || "").toUpperCase().includes(cat)) return false;
     if(q){

@@ -389,6 +389,27 @@ class TestSecurityWatcher(unittest.TestCase):
             m_send.assert_called_once()
             self.assertIn("Terkirim ulang dari antrean", m_send.call_args[0][2])
 
+    def test_anti_tamper_self_defense_detection_and_self_fim(self) -> None:
+        # 1. Malware attempting to kill/stop Guardian SOC or wipe crontab -> CRITICAL auto_kill=True
+        for bad_cmd in (
+            "pkill -f guardian-soc",
+            "systemctl --user stop guardian-soc.service",
+            "crontab -r",
+            "rm -rf /DATA/AppData/server-guardian-monitor",
+        ):
+            finding = sw.classify_process(
+                {"pid": "777", "ppid": "1", "user": "www-data", "comm": "sh", "args": bad_cmd, "exe": "/bin/sh"},
+                {},
+            )
+            self.assertIsNotNone(finding, f"Expected Anti-Tamper trigger for: {bad_cmd}")
+            self.assertEqual(finding["category"], "ANTI-TAMPER / SELF-DEFENSE")
+            self.assertTrue(finding["auto_kill"])
+
+        # 2. Self-FIM includes Guardian SOC's own core defense scripts
+        hashes = sw.snapshot_persistence_hashes()
+        for key in ("guardian_security_watcher", "guardian_soc_engine", "guardian_soc_daemon", "guardian_soc_web"):
+            self.assertIn(key, hashes)
+
 
 if __name__ == "__main__":
     unittest.main()

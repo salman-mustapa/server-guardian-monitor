@@ -7,6 +7,7 @@ incidents/
 .guardian_canary/
 soc_incidents.db*
 .soc-initial-login
+.crontab.baseline
 __pycache__/
 *.pyc
 apply-all-hardening.sh
