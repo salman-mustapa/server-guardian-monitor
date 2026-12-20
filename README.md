@@ -160,32 +160,83 @@ server-guardian-monitor/
 ├── setup-auditd-soc.sh       # Optional ultra-lightweight kernel auditd setup (30 MB log cap)
 ├── harden-self-defense.sh    # Optional reversible chattr +i immutable lock for core defense scripts
 ├── setup-fail2ban.sh         # Optional Fail2Ban SSH/Nginx hardening helper
-└── test_*.py                 # 33 automated unit & integration tests
+└── test_*.py                 # 34 automated unit & integration tests
 ```
 
 ---
 
-## Quick Start
+## Complete Production Setup Guide
 
+### Step 1 — Clone & Initial Configuration
 ```bash
 git clone https://github.com/salman-mustapa/server-guardian-monitor.git
 cd server-guardian-monitor
 
-# 1. Interactive setup (Telegram Bot Token, Chat ID, crons, baseline)
+# Interactive setup: Telegram Bot Token, Chat ID, cron jobs & clean FIM baseline
 bash install.sh
 
-# 2. Set Guardian SOC Web login password (stored as PBKDF2-SHA256 hash in .env chmod 600)
+# Set Guardian SOC Web login password (stored as PBKDF2-SHA256 hash in .env chmod 600)
 python3 soc_web.py --set-password 'YourStrongPasswordHere'
-
-# 3. Run Guardian SOC Web Console + Real-Time Kernel Daemon (port 8099, LAN/Tailscale only)
-python3 soc_web.py --with-daemon
-
-# 4. (Optional) Enable kernel auditd for sub-second (<0.1s) hit-and-run command capture
-sudo bash setup-auditd-soc.sh
-
-# 5. (Optional) Lock core defense scripts against tampering (reversible with `unlock`)
-sudo bash harden-self-defense.sh lock
 ```
+
+### Step 2 — Run Persistent Service (`systemd --user` with Hard RAM/CPU Limits)
+```bash
+# Allow user services to run persistently across reboots & logouts
+sudo loginctl enable-linger "$USER"
+
+mkdir -p ~/.config/systemd/user
+cat <<EOF > ~/.config/systemd/user/guardian-soc.service
+[Unit]
+Description=Guardian SOC Web Console & Real-Time Kernel Defense Daemon
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=$(pwd)
+ExecStart=/usr/bin/python3 $(pwd)/soc_web.py --with-daemon
+Restart=always
+RestartSec=5
+MemoryMax=180M
+CPUQuota=35%
+StandardOutput=append:$(pwd)/guardian-soc.log
+StandardError=append:$(pwd)/guardian-soc.log
+
+[Install]
+WantedBy=default.target
+EOF
+
+systemctl --user daemon-reload
+systemctl --user enable --now guardian-soc.service
+systemctl --user status guardian-soc.service --no-pager
+```
+> **Note on Cron Watchdog:** `run-security-watcher.sh` automatically exports `XDG_RUNTIME_DIR="/run/user/$(id -u)"` and `DBUS_SESSION_BUS_ADDRESS` so `systemctl --user` works reliably inside cron without false alarms, backed by a direct `http://127.0.0.1:8099/health` check.
+
+### Step 3 — Enable Kernel `auditd` (`< 0.1 s` Hit-and-Run Command Capture)
+```bash
+sudo bash setup-auditd-soc.sh
+systemctl --user restart guardian-soc.service
+```
+This installs `auditd`, caps audit logs safely at **30 MB** (5 × 6 MB rotation), loads targeted low-noise rules (`guardian_exec`, `guardian_shadow`, `guardian_docker`), and grants `adm` read access so Guardian SOC tails `/var/log/audit/audit.log` without running as root.
+
+### Step 4 — Lock Core Defense Files Against Tampering (`chattr +i`)
+```bash
+# 1. Sync clean Self-FIM baseline first
+python3 security_watcher.py --init-baseline
+
+# 2. Apply kernel immutable (+i) lock on all core defense scripts & service unit
+sudo bash harden-self-defense.sh lock
+
+# Verify immutable status (+i flag)
+bash harden-self-defense.sh status
+```
+> **Upgrading / `git pull` later:** Because core scripts are locked immutable (`+i`), always unlock first, pull updates, re-sync baseline, and re-lock:
+> ```bash
+> sudo bash harden-self-defense.sh unlock
+> git pull origin main
+> python3 security_watcher.py --init-baseline
+> sudo bash harden-self-defense.sh lock
+> systemctl --user restart guardian-soc.service
+> ```
 
 ### Safe Malware Sample Export (DFIR Standard)
 Quarantined files (`chmod 000`) and rescued RAM binaries can be downloaded safely from the Web UI as a **password-protected ZIP (`password: infected`)** containing:
