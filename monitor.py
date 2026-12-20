@@ -219,10 +219,21 @@ def save_state(state_path: Path, state: dict[str, Any]) -> None:
 # ==============================================================================
 
 
+def _strip_html_tags(text: str) -> str:
+    """Fallback plain-text sanitizer when Telegram rejects HTML entities."""
+    plain = re.sub(r"<[^>]+>", "", text)
+    return html.unescape(plain)
+
+
 def send_telegram(bot_token: str, chat_id: str, html_message: str, dry_run: bool = False) -> bool:
-    """Send an HTML-formatted message to Telegram without ever logging the token."""
-    trimmed = html_message[:4000]
-    if len(html_message) > 4000:
+    """Send an HTML-formatted message to Telegram with retries & plain-text fallback (never logs token)."""
+    trimmed = html_message[:3950]
+    if len(html_message) > 3950:
+        # Avoid broken unclosed <pre> or <code> tags on truncation
+        if trimmed.count("<pre>") > trimmed.count("</pre>"):
+            trimmed += "</pre>"
+        if trimmed.count("<code>") > trimmed.count("</code>"):
+            trimmed += "</code>"
         trimmed = trimmed + "\n<i>...(terpotong batas Telegram)</i>"
 
     if dry_run:
@@ -240,41 +251,62 @@ def send_telegram(bot_token: str, chat_id: str, html_message: str, dry_run: bool
         return False
 
     url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-    payload = urllib.parse.urlencode(
-        {
+    ctx = ssl.create_default_context()
+    use_html = True
+
+    for attempt in range(1, 4):
+        params: dict[str, str] = {
             "chat_id": chat_id,
-            "text": trimmed,
-            "parse_mode": "HTML",
+            "text": trimmed if use_html else _strip_html_tags(trimmed)[:4000],
             "disable_web_page_preview": "true",
         }
-    ).encode("utf-8")
+        if use_html:
+            params["parse_mode"] = "HTML"
+        payload = urllib.parse.urlencode(params).encode("utf-8")
+        req = urllib.request.Request(url, data=payload, method="POST")
 
-    req = urllib.request.Request(url, data=payload, method="POST")
-    ctx = ssl.create_default_context()
-    try:
-        with urllib.request.urlopen(req, timeout=15, context=ctx) as resp:
-            body = resp.read().decode("utf-8", errors="replace")
-            data = json.loads(body)
-            if not data.get("ok"):
+        try:
+            with urllib.request.urlopen(req, timeout=15, context=ctx) as resp:
+                body = resp.read().decode("utf-8", errors="replace")
+                data = json.loads(body)
+                if data.get("ok"):
+                    return True
                 print(
                     f"[{now_short_str()}] ERROR: Telegram API returned not-ok: {data.get('description')}",
                     file=sys.stderr,
                 )
-                return False
-            return True
-    except urllib.error.HTTPError as exc:
-        err_body = exc.read().decode("utf-8", errors="replace")[:300]
-        print(
-            f"[{now_short_str()}] ERROR: Telegram HTTP {exc.code}: {err_body}",
-            file=sys.stderr,
-        )
-        return False
-    except Exception as exc:
-        print(
-            f"[{now_short_str()}] ERROR: Gagal kirim Telegram ({type(exc).__name__})",
-            file=sys.stderr,
-        )
-        return False
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="replace")[:300]
+            print(
+                f"[{now_short_str()}] ERROR: Telegram HTTP {exc.code} (attempt {attempt}/3): {err_body}",
+                file=sys.stderr,
+            )
+            if exc.code == 400 and use_html and "parse entities" in err_body.lower():
+                use_html = False
+                continue
+            if exc.code == 429:
+                wait_s = 2 * attempt
+                try:
+                    j = json.loads(err_body)
+                    wait_s = min(int(j.get("parameters", {}).get("retry_after", wait_s)), 8)
+                except Exception:
+                    pass
+                time.sleep(wait_s)
+                continue
+            if exc.code >= 500 and attempt < 3:
+                time.sleep(1.5 * attempt)
+                continue
+            return False
+        except Exception as exc:
+            print(
+                f"[{now_short_str()}] ERROR: Gagal kirim Telegram ({type(exc).__name__}, attempt {attempt}/3)",
+                file=sys.stderr,
+            )
+            if attempt < 3:
+                time.sleep(1.5 * attempt)
+                continue
+            return False
+    return False
 
 
 def ping_healthchecks(ping_url: str, dry_run: bool = False) -> bool:
