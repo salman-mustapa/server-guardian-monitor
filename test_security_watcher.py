@@ -548,6 +548,33 @@ class TestSecurityWatcher(unittest.TestCase):
             else:
                 os.environ["SOC_PUBLIC_URL"] = old
 
+    def test_soc_ui_account_drawer_and_js_integrity(self) -> None:
+        import re
+        import shutil
+        import subprocess
+
+        ui_path = Path(__file__).resolve().parent / "soc_ui.html"
+        html_txt = ui_path.read_text(encoding="utf-8")
+        m = re.search(r"<script>(.*)</script>", html_txt, re.S)
+        self.assertIsNotNone(m)
+        js = m.group(1)
+        defined = set(re.findall(r"\b(?:async\s+)?function\s+([A-Za-z0-9_$]+)\s*\(", js))
+        self.assertIn("openDrawerShell", defined)
+        self.assertIn("openAccountDrawer", defined)
+        self.assertIn("saveAccountCredentials", defined)
+        self.assertNotIn("openDrawer(", js)
+        self.assertNotIn('value="salman"', html_txt)
+        self.assertIn("openDrawerShell();", js[js.find("function openAccountDrawer"):])
+        if shutil.which("node"):
+            with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as tf:
+                tf.write(js)
+                tf_path = tf.name
+            try:
+                res = subprocess.run(["node", "--check", tf_path], capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, res.stderr)
+            finally:
+                Path(tf_path).unlink(missing_ok=True)
+
 
 if __name__ == "__main__":
     unittest.main()

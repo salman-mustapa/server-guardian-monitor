@@ -1972,7 +1972,7 @@ function openAccountDrawer(){
           <label for="acctNewPass2">Konfirmasi Password Baru</label>
           <input id="acctNewPass2" type="password" placeholder="Ulangi password baru" autocomplete="new-password">
         </div>
-        <div class="field" style="padding-top:8px;border-top:1px solid var(--border)">
+        <div class="field" style="padding-top:8px;border-top:1px solid var(--line)">
           <label for="acctCurPass">Password Saat Ini (wajib untuk verifikasi)</label>
           <input id="acctCurPass" type="password" required placeholder="Masukkan password Anda sekarang" autocomplete="current-password">
         </div>
@@ -1984,7 +1984,8 @@ function openAccountDrawer(){
       </form>
     </div>
   `;
-  openDrawer();
+  openDrawerShell();
+  setTimeout(() => { const el = document.getElementById("acctNewUser"); if(el) el.focus(); }, 40);
 }
 
 async function saveAccountCredentials(e){
