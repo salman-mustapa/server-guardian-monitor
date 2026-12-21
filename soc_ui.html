@@ -297,8 +297,8 @@ table.log-tbl tr:hover td{background:var(--hover)}
       </div>
     </div>
     <form id="loginForm">
-      <div class="field"><label for="lu">Username</label><input id="lu" autocomplete="username" value="salman" required></div>
-      <div class="field"><label for="lp">Password</label><input id="lp" type="password" autocomplete="current-password" required></div>
+      <div class="field"><label for="lu">Username</label><input id="lu" autocomplete="username" placeholder="Masukkan username" required></div>
+      <div class="field"><label for="lp">Password</label><input id="lp" type="password" autocomplete="current-password" placeholder="Masukkan password" required></div>
       <button class="btn btn-primary" style="width:100%;height:36px" type="submit">Masuk ke konsol</button>
       <div id="loginErr" class="err-msg"></div>
     </form>
@@ -342,6 +342,10 @@ table.log-tbl tr:hover td{background:var(--hover)}
       <span class="safe-pill" title="Jaringan host, Tailscale, dan SSH dilindungi dari lockdown otomatis">
         <span class="dot on"></span>Host anti-lockout
       </span>
+      <button class="btn" type="button" onclick="openAccountDrawer()" title="Ganti username atau password konsol">
+        <svg class="ic" viewBox="0 0 24 24"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+        <span id="topUserLbl">Akun</span>
+      </button>
       <button class="btn" type="button" onclick="refreshAll()">
         <svg class="ic" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 3v6h-6"/></svg>
         Segarkan
@@ -604,6 +608,7 @@ table.log-tbl tr:hover td{background:var(--hover)}
 
 <script>
 const STATE = {
+  user: "",
   csrf: "",
   activeSec: "incidents",
   sevFilter: "",
@@ -826,7 +831,10 @@ async function refreshAll(){
     api("/api/incidents?sim=0"),
     api("/api/containment"),
   ]);
+  STATE.user = ov.user || STATE.user;
   STATE.csrf = ov.csrf || STATE.csrf;
+  const uLbl = document.getElementById("topUserLbl");
+  if(uLbl && STATE.user) uLbl.textContent = STATE.user;
   STATE.stats = ov.stats || {};
   STATE.daemon = ov.daemon || {};
   STATE.incidents = inc.incidents || [];
@@ -1752,7 +1760,10 @@ async function openStandaloneCase(){
   document.getElementById("standaloneView").classList.remove("hidden");
 
   const [ov, d] = await Promise.all([api("/api/overview"), api("/api/incidents/" + encodeURIComponent(cid))]);
+  STATE.user = ov.user || STATE.user;
   STATE.csrf = ov.csrf || STATE.csrf;
+  const uLbl = document.getElementById("topUserLbl");
+  if(uLbl && STATE.user) uLbl.textContent = STATE.user;
   STATE.currentCase = d.incident;
   STATE.gZoom = 1; STATE.gPanX = 18; STATE.gPanY = 18;
   STATE.drawerTab = STATE.drawerTab || "graph";
@@ -1935,6 +1946,74 @@ async function runSim(sc){
   switchSection("incidents");
   await refreshAll();
   await openIncidentDrawer(d.case_id);
+}
+
+function openAccountDrawer(){
+  STATE.drawerMode = "account";
+  document.getElementById("dBadges").innerHTML = `<span class="tag tag-OK">Pengaturan Akun</span>`;
+  document.getElementById("dTitle").textContent = "Ubah Username & Password";
+  const sub = document.getElementById("dSub");
+  sub.textContent = "Perubahan langsung disimpan aman ke .env (chmod 600) & tercatat di Log Aktivitas.";
+  sub.classList.remove("hidden");
+  document.getElementById("dNewTabBtn").classList.add("hidden");
+  document.getElementById("dTabs").innerHTML = `<button class="dtab active" type="button">Kredensial Login</button>`;
+  document.getElementById("dBody").innerHTML = `
+    <div style="max-width:460px">
+      <form id="acctForm" onsubmit="saveAccountCredentials(event)">
+        <div class="field">
+          <label for="acctNewUser">Username Baru (3–32 karakter: huruf, angka, . _ -)</label>
+          <input id="acctNewUser" value="${esc(STATE.user)}" minlength="3" maxlength="32" pattern="[A-Za-z0-9._-]{3,32}" required autocomplete="username">
+        </div>
+        <div class="field">
+          <label for="acctNewPass">Password Baru (opsional, minimal 10 karakter — kosongkan jika hanya ganti username)</label>
+          <input id="acctNewPass" type="password" minlength="10" placeholder="Kosongkan jika password tetap" autocomplete="new-password">
+        </div>
+        <div class="field">
+          <label for="acctNewPass2">Konfirmasi Password Baru</label>
+          <input id="acctNewPass2" type="password" placeholder="Ulangi password baru" autocomplete="new-password">
+        </div>
+        <div class="field" style="padding-top:8px;border-top:1px solid var(--border)">
+          <label for="acctCurPass">Password Saat Ini (wajib untuk verifikasi)</label>
+          <input id="acctCurPass" type="password" required placeholder="Masukkan password Anda sekarang" autocomplete="current-password">
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;margin-top:12px">
+          <button class="btn btn-primary" type="submit">Simpan perubahan</button>
+          <button class="btn" type="button" onclick="closeDrawer()">Batal</button>
+        </div>
+        <div id="acctErr" class="err-msg"></div>
+      </form>
+    </div>
+  `;
+  openDrawer();
+}
+
+async function saveAccountCredentials(e){
+  e.preventDefault();
+  const errEl = document.getElementById("acctErr");
+  errEl.textContent = "";
+  const new_username = document.getElementById("acctNewUser").value.trim();
+  const new_password = document.getElementById("acctNewPass").value;
+  const new_password2 = document.getElementById("acctNewPass2").value;
+  const current_password = document.getElementById("acctCurPass").value;
+  if(new_password && new_password !== new_password2){
+    errEl.textContent = "Konfirmasi password baru tidak cocok.";
+    return;
+  }
+  try{
+    const d = await api("/api/account/update", {
+      method: "POST",
+      body: JSON.stringify({ current_password, new_username, new_password }),
+    });
+    STATE.user = d.user || STATE.user;
+    STATE.csrf = d.csrf || STATE.csrf;
+    const uLbl = document.getElementById("topUserLbl");
+    if(uLbl && STATE.user) uLbl.textContent = STATE.user;
+    toast(d.message || "Akun berhasil diperbarui");
+    closeDrawer();
+    if(STATE.activeSec === "audit") await loadAudit();
+  }catch(err){
+    errEl.textContent = err.message;
+  }
 }
 
 async function bootAuthenticated(){

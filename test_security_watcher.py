@@ -410,6 +410,144 @@ class TestSecurityWatcher(unittest.TestCase):
         for key in ("guardian_security_watcher", "guardian_soc_engine", "guardian_soc_daemon", "guardian_soc_web"):
             self.assertIn(key, hashes)
 
+    def test_soc_web_proxy_hardening_robots_and_account_update(self) -> None:
+        import http.client
+        import json
+        import threading
+        import soc_engine
+        import soc_web
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            env_file = td / ".env"
+            user, _ = soc_web.ensure_auth_in_env(env_file, reset_password="OldStrongPassword1!", set_username="admin_old")
+            self.assertEqual(user, "admin_old")
+
+            kv = {}
+            for line in env_file.read_text(encoding="utf-8").splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    kv[k.strip()] = v.strip().strip('"')
+
+            store = soc_engine.SocStore(db_path=td / "test.db")
+            cfg = {"quarantine_dir": td / "quar", "hostname": "test-host"}
+            cfg["quarantine_dir"].mkdir()
+            srv = soc_web.GuardianSocServer(
+                ("127.0.0.1", 0),
+                store,
+                cfg,
+                None,
+                kv["SOC_WEB_USER"],
+                kv["SOC_WEB_PASS_HASH"],
+                kv["SOC_SESSION_SECRET"],
+                env_path=env_file,
+            )
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                # 1. /robots.txt returns Disallow: / and X-Robots-Tag
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("GET", "/robots.txt", headers={"X-Forwarded-Proto": "https", "CF-Connecting-IP": "203.0.113.55"})
+                r = c.getresponse()
+                body = r.read().decode()
+                self.assertEqual(r.status, 200)
+                self.assertIn("Disallow: /", body)
+                self.assertIn("noindex", r.getheader("X-Robots-Tag", ""))
+                self.assertIn("max-age=", r.getheader("Strict-Transport-Security", ""))
+
+                # 2. Login via Cloudflare proxy sets Secure cookie & logs real CF-Connecting-IP
+                c.request(
+                    "POST",
+                    "/api/login",
+                    body=json.dumps({"username": "admin_old", "password": "OldStrongPassword1!"}),
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Forwarded-Proto": "https",
+                        "CF-Connecting-IP": "198.51.100.77",
+                    },
+                )
+                r = c.getresponse()
+                data = json.loads(r.read().decode())
+                cookie_hdr = r.getheader("Set-Cookie", "")
+                self.assertEqual(r.status, 200)
+                self.assertTrue(data["ok"])
+                self.assertIn("Secure", cookie_hdr)
+                self.assertIn("HttpOnly", cookie_hdr)
+                sid = cookie_hdr.split(";")[0]
+                csrf = data["csrf"]
+                events = store.list_audit_events(5)
+                self.assertEqual(events[0]["target"], "198.51.100.77")
+
+                # 3. Account update rejects wrong current password
+                c.request(
+                    "POST",
+                    "/api/account/update",
+                    body=json.dumps({"current_password": "WrongPassword!", "new_username": "salman_new"}),
+                    headers={"Content-Type": "application/json", "Cookie": sid, "X-CSRF-Token": csrf},
+                )
+                r = c.getresponse()
+                r.read()
+                self.assertEqual(r.status, 403)
+
+                # 4. Account update succeeds with valid current password, rotates session & writes .env
+                c.request(
+                    "POST",
+                    "/api/account/update",
+                    body=json.dumps({
+                        "current_password": "OldStrongPassword1!",
+                        "new_username": "salman_soc",
+                        "new_password": "NewVeryStrongPassword2!",
+                    }),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Cookie": sid,
+                        "X-CSRF-Token": csrf,
+                        "X-Forwarded-Proto": "https",
+                        "CF-Connecting-IP": "198.51.100.77",
+                    },
+                )
+                r = c.getresponse()
+                upd = json.loads(r.read().decode())
+                new_cookie = r.getheader("Set-Cookie", "")
+                self.assertEqual(r.status, 200)
+                self.assertEqual(upd["user"], "salman_soc")
+                self.assertIn("Secure", new_cookie)
+                self.assertEqual(srv.auth_user, "salman_soc")
+                self.assertIn('SOC_WEB_USER="salman_soc"', env_file.read_text(encoding="utf-8"))
+
+                # 5. Old cookie is invalidated after password rotation
+                c.request("GET", "/api/overview", headers={"Cookie": sid})
+                r = c.getresponse()
+                r.read()
+                self.assertEqual(r.status, 401)
+
+                # 6. New cookie works cleanly
+                c.request("GET", "/api/overview", headers={"Cookie": new_cookie.split(";")[0]})
+                r = c.getresponse()
+                ov = json.loads(r.read().decode())
+                self.assertEqual(r.status, 200)
+                self.assertEqual(ov["user"], "salman_soc")
+                c.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_telegram_soc_footer_uses_public_url(self) -> None:
+        import soc_engine
+
+        old = os.environ.get("SOC_PUBLIC_URL")
+        try:
+            os.environ["SOC_PUBLIC_URL"] = "https://soc.example.com/"
+            rec = {"case_id": "CASE-TEST-01", "mitre_id": "T1059", "storyline": {}}
+            footer = soc_engine.format_storyline_telegram_footer(rec)
+            self.assertIn("https://soc.example.com/#case/CASE-TEST-01", footer)
+        finally:
+            if old is None:
+                os.environ.pop("SOC_PUBLIC_URL", None)
+            else:
+                os.environ["SOC_PUBLIC_URL"] = old
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,9 +2,10 @@
 """
 Guardian SOC Web Dashboard & Unified Real-Time Server (mances-pc).
 - Pure Python 3 stdlib (ThreadingHTTPServer + SQLite + PBKDF2-HMAC-SHA256 Auth)
-- LAN & Tailscale ONLY (port 8099, never exposed to public Cloudflare Tunnel)
+- Supports LAN, Tailscale, and hardened Cloudflare Tunnel / HTTPS Reverse Proxy
+  (validated CF-Connecting-IP real-IP rate-limiting & audit logging, Secure cookies, HSTS, noindex)
 - Interactive Attack Storyline Viewer, Incident History, Quarantine/Container Manager,
-  Local Threat Intel Lookup, and Safe Red-Team Simulation Lab.
+  Local Threat Intel Lookup, and Account Credential Management.
 - Runs alongside GuardianRealtimeDaemon (kernel inotify + anti-ransomware canary + lateral movement)
   in a single lightweight process (~25 MB RAM, 0 Docker containers).
 """
@@ -16,6 +17,7 @@ import base64
 import hashlib
 import hmac
 import html
+import ipaddress
 import json
 import os
 import re
@@ -98,13 +100,50 @@ def verify_session_token(token: str, secret: str) -> dict[str, str] | None:
         return None
 
 
-def ensure_auth_in_env(env_path: Path, reset_password: str | None = None) -> tuple[str, str | None]:
-    """Ensure SOC_WEB_USER, SOC_WEB_PASS_HASH, SOC_SESSION_SECRET exist in .env (chmod 600)."""
+USERNAME_RE = re.compile(r"^[A-Za-z0-9._-]{3,32}$")
+
+
+def validate_username(username: str) -> str:
+    u = username.strip()
+    if not USERNAME_RE.match(u):
+        raise ValueError("Username harus 3–32 karakter (hanya huruf, angka, titik, underscore, atau tanda hubung).")
+    return u
+
+
+def _write_env_updates(env_path: Path, updates: dict[str, str]) -> None:
     existing_lines: list[str] = []
-    kv: dict[str, str] = {}
     if env_path.is_file():
         existing_lines = env_path.read_text(encoding="utf-8", errors="replace").splitlines()
-        for line in existing_lines:
+    out_lines: list[str] = []
+    written: set[str] = set()
+    for line in existing_lines:
+        s = line.strip()
+        if s and not s.startswith("#") and "=" in s:
+            k = s.split("=", 1)[0].strip()
+            if k in updates:
+                out_lines.append(f'{k}="{updates[k]}"')
+                written.add(k)
+                continue
+        out_lines.append(line)
+    for k, v in updates.items():
+        if k not in written:
+            out_lines.append(f'{k}="{v}"')
+    env_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+    try:
+        os.chmod(env_path, 0o600)
+    except OSError:
+        pass
+
+
+def ensure_auth_in_env(
+    env_path: Path,
+    reset_password: str | None = None,
+    set_username: str | None = None,
+) -> tuple[str, str | None]:
+    """Ensure SOC_WEB_USER, SOC_WEB_PASS_HASH, SOC_SESSION_SECRET exist in .env (chmod 600)."""
+    kv: dict[str, str] = {}
+    if env_path.is_file():
+        for line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
             s = line.strip()
             if s and not s.startswith("#") and "=" in s:
                 k, v = s.split("=", 1)
@@ -114,39 +153,28 @@ def ensure_auth_in_env(env_path: Path, reset_password: str | None = None) -> tup
     generated_plain: str | None = None
     updates: dict[str, str] = {}
 
-    if "SOC_WEB_USER" not in kv:
+    if set_username is not None:
+        user = validate_username(set_username)
         updates["SOC_WEB_USER"] = user
+    elif "SOC_WEB_USER" not in kv:
+        updates["SOC_WEB_USER"] = user
+
     if reset_password is not None:
+        if len(reset_password) < 8:
+            raise ValueError("Password minimal 8 karakter.")
         updates["SOC_WEB_PASS_HASH"] = hash_password(reset_password)
         generated_plain = reset_password
     elif "SOC_WEB_PASS_HASH" not in kv:
         generated_plain = f"Soc-{secrets.token_urlsafe(9)}"
         updates["SOC_WEB_PASS_HASH"] = hash_password(generated_plain)
+
     if "SOC_SESSION_SECRET" not in kv:
         updates["SOC_SESSION_SECRET"] = secrets.token_hex(32)
     if "SOC_WEB_PORT" not in kv:
         updates["SOC_WEB_PORT"] = "8099"
 
     if updates:
-        out_lines = []
-        written: set[str] = set()
-        for line in existing_lines:
-            s = line.strip()
-            if s and not s.startswith("#") and "=" in s:
-                k = s.split("=", 1)[0].strip()
-                if k in updates:
-                    out_lines.append(f'{k}="{updates[k]}"')
-                    written.add(k)
-                    continue
-            out_lines.append(line)
-        for k, v in updates.items():
-            if k not in written:
-                out_lines.append(f'{k}="{v}"')
-        env_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
-        try:
-            os.chmod(env_path, 0o600)
-        except OSError:
-            pass
+        _write_env_updates(env_path, updates)
     return user, generated_plain
 
 
@@ -370,6 +398,7 @@ class GuardianSocServer(ThreadingHTTPServer):
         auth_user: str,
         auth_hash: str,
         session_secret: str,
+        env_path: Path = DEFAULT_ENV_PATH,
     ) -> None:
         super().__init__(addr, GuardianSocHandler)
         self.store = store
@@ -378,6 +407,7 @@ class GuardianSocServer(ThreadingHTTPServer):
         self.auth_user = auth_user
         self.auth_hash = auth_hash
         self.session_secret = session_secret
+        self.env_path = env_path
         self.login_fails: dict[str, list[float]] = defaultdict(list)
 
 
@@ -387,11 +417,50 @@ class GuardianSocHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: Any) -> None:
         return  # quiet clean logging
 
+    def _is_local_proxy(self) -> bool:
+        return self.client_address[0] in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+
+    def _client_ip(self) -> str:
+        """Return real client IP, trusting CF-Connecting-IP/XFF ONLY from local reverse proxy."""
+        raw_peer = self.client_address[0]
+        if self._is_local_proxy():
+            candidates: list[str] = []
+            cf_ip = (self.headers.get("CF-Connecting-IP") or "").strip()
+            if cf_ip:
+                candidates.append(cf_ip)
+            xff = (self.headers.get("X-Forwarded-For") or "").strip()
+            if xff:
+                candidates.append(xff.split(",")[0].strip())
+            for cand in candidates:
+                try:
+                    return str(ipaddress.ip_address(cand))
+                except ValueError:
+                    continue
+        return raw_peer
+
+    def _is_https(self) -> bool:
+        if not self._is_local_proxy():
+            return False
+        proto = (self.headers.get("X-Forwarded-Proto") or "").strip().lower()
+        if proto == "https":
+            return True
+        cf_vis = (self.headers.get("CF-Visitor") or "").lower()
+        return '"https"' in cf_vis
+
+    def _cookie_header(self, tok: str, max_age: int) -> str:
+        base = f"guardian_soc_sid={tok}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}"
+        if self._is_https():
+            base += "; Secure"
+        return base
+
     def _sec_headers(self) -> None:
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Robots-Tag", "noindex, nofollow, noarchive")
+        if self._is_https():
+            self.send_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
         self.send_header(
             "Content-Security-Policy",
             "default-src 'self' 'unsafe-inline'; "
@@ -469,6 +538,9 @@ class GuardianSocHandler(BaseHTTPRequestHandler):
             return
         if path == "/favicon.svg":
             self._send_bytes(FAVICON_SVG.encode("utf-8"), "image/svg+xml")
+            return
+        if path == "/robots.txt":
+            self._send_bytes(b"User-agent: *\nDisallow: /\n", "text/plain; charset=utf-8")
             return
         if path == "/health":
             self._send_json({"ok": True, "service": "guardian-soc"})
@@ -702,7 +774,7 @@ class GuardianSocHandler(BaseHTTPRequestHandler):
         path = parsed.path
 
         if path == "/api/login":
-            client_ip = self.client_address[0]
+            client_ip = self._client_ip()
             now = time.time()
             fails = [t for t in self.server.login_fails[client_ip] if now - t < 300]
             self.server.login_fails[client_ip] = fails
@@ -718,7 +790,7 @@ class GuardianSocHandler(BaseHTTPRequestHandler):
                 self.server.store.log_audit(u, "LOGIN", client_ip, "Berhasil masuk Web Guardian SOC")
                 self._send_json(
                     {"ok": True, "user": u, "csrf": csrf},
-                    extra_headers={"Set-Cookie": f"guardian_soc_sid={tok}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400"},
+                    extra_headers={"Set-Cookie": self._cookie_header(tok, 86400)},
                 )
             else:
                 self.server.login_fails[client_ip].append(now)
@@ -729,12 +801,69 @@ class GuardianSocHandler(BaseHTTPRequestHandler):
         if path == "/api/logout":
             self._send_json(
                 {"ok": True},
-                extra_headers={"Set-Cookie": "guardian_soc_sid=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"},
+                extra_headers={"Set-Cookie": self._cookie_header("", 0)},
             )
             return
 
         sess = self._require_auth(check_csrf=True)
         if not sess:
+            return
+
+        if path == "/api/account/update":
+            client_ip = self._client_ip()
+            now = time.time()
+            fails = [t for t in self.server.login_fails[client_ip] if now - t < 300]
+            self.server.login_fails[client_ip] = fails
+            if len(fails) >= 6:
+                self._send_json({"error": "Terlalu banyak percobaan gagal. Coba lagi 5 menit."}, status=429)
+                return
+            body = self._read_json_body()
+            current_pw = str(body.get("current_password", ""))
+            new_user_raw = str(body.get("new_username", "")).strip()
+            new_pw = str(body.get("new_password", ""))
+            if not verify_password(current_pw, self.server.auth_hash):
+                self.server.login_fails[client_ip].append(now)
+                self.server.store.log_audit(sess["user"], "CHANGE_ACCOUNT_FAIL", client_ip, "Password saat ini salah")
+                self._send_json({"error": "Password saat ini salah"}, status=403)
+                return
+            try:
+                target_user = validate_username(new_user_raw) if new_user_raw else self.server.auth_user
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+                return
+            if new_pw and len(new_pw) < 10:
+                self._send_json({"error": "Password baru minimal 10 karakter."}, status=400)
+                return
+            updates: dict[str, str] = {}
+            changed_fields: list[str] = []
+            if target_user != self.server.auth_user:
+                updates["SOC_WEB_USER"] = target_user
+                changed_fields.append(f"username:{self.server.auth_user}->{target_user}")
+            if new_pw:
+                new_hash = hash_password(new_pw)
+                new_secret = secrets.token_hex(32)
+                updates["SOC_WEB_PASS_HASH"] = new_hash
+                updates["SOC_SESSION_SECRET"] = new_secret
+                changed_fields.append("password:rotated")
+            if not updates:
+                self._send_json({"ok": True, "user": self.server.auth_user, "csrf": sess["csrf"], "message": "Tidak ada perubahan."})
+                return
+            try:
+                _write_env_updates(self.server.env_path, updates)
+            except OSError as exc:
+                self._send_json({"error": f"Gagal menyimpan .env: {exc}"}, status=500)
+                return
+            self.server.auth_user = target_user
+            if "SOC_WEB_PASS_HASH" in updates:
+                self.server.auth_hash = updates["SOC_WEB_PASS_HASH"]
+            if "SOC_SESSION_SECRET" in updates:
+                self.server.session_secret = updates["SOC_SESSION_SECRET"]
+            tok, csrf = make_session_token(target_user, self.server.session_secret)
+            self.server.store.log_audit(target_user, "CHANGE_ACCOUNT", client_ip, ", ".join(changed_fields))
+            self._send_json(
+                {"ok": True, "user": target_user, "csrf": csrf, "message": "Kredensial akun berhasil diperbarui."},
+                extra_headers={"Set-Cookie": self._cookie_header(tok, 86400)},
+            )
             return
 
         if path.startswith("/api/incidents/") and path.endswith("/resolve"):
@@ -824,14 +953,15 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--with-daemon", action="store_true", help="Also start real-time inotify/canary/lateral daemon")
     parser.add_argument("--init-auth", action="store_true", help="Initialize login credentials in .env and exit")
+    parser.add_argument("--set-username", default=None, help="Change Guardian SOC web login username in .env")
     parser.add_argument("--set-password", default=None, help="Reset Guardian SOC web login password in .env")
     args = parser.parse_args()
 
-    if args.init_auth or args.set_password is not None:
-        user, plain = ensure_auth_in_env(args.env, reset_password=args.set_password)
+    if args.init_auth or args.set_password is not None or args.set_username is not None:
+        user, plain = ensure_auth_in_env(args.env, reset_password=args.set_password, set_username=args.set_username)
         print(f"SOC_WEB_USER={user}")
         if plain:
-            print(f"INITIAL_PASSWORD_GENERATED=YES (len={len(plain)})")
+            print(f"PASSWORD_UPDATED=YES (len={len(plain)})")
         else:
             print("SOC_WEB_PASS_HASH already configured.")
         return 0
@@ -850,7 +980,7 @@ def main() -> int:
         daemon = soc_daemon.GuardianRealtimeDaemon(store, cfg)
         daemon.start()
 
-    httpd = GuardianSocServer((args.host, port), store, cfg, daemon, auth_user, auth_hash, session_secret)
+    httpd = GuardianSocServer((args.host, port), store, cfg, daemon, auth_user, auth_hash, session_secret, env_path=args.env)
 
     def _shutdown(_signum: int, _frame: Any) -> None:
         if daemon:

@@ -1253,9 +1253,15 @@ def format_storyline_telegram_footer(rec: dict[str, Any]) -> str:
         top_t = ", ".join(s.get("mitre_id", "") for s in pa["intent_steps"][:4] if s.get("mitre_id"))
         if top_t:
             parts.append(f"🎯 <b>Teknik Terdeteksi:</b> <code>{html.escape(top_t)}</code>")
-    parts.append(f"🔎 <b>Storyline Web:</b> <code>{html.escape(lan_url)}/#case/{html.escape(cid)}</code>")
-    if ts_url:
-        parts.append(f"🔐 <b>Via Tailscale:</b> <code>{html.escape(ts_url)}/#case/{html.escape(cid)}</code>")
+    public_url = os.environ.get("SOC_PUBLIC_URL", "").strip().rstrip("/")
+    if public_url:
+        parts.append(f"🌐 <b>Storyline Web:</b> <code>{html.escape(public_url)}/#case/{html.escape(cid)}</code>")
+        if ts_url:
+            parts.append(f"🔐 <b>Tailscale Backup:</b> <code>{html.escape(ts_url)}/#case/{html.escape(cid)}</code>")
+    else:
+        parts.append(f"🔎 <b>Storyline Web:</b> <code>{html.escape(lan_url)}/#case/{html.escape(cid)}</code>")
+        if ts_url:
+            parts.append(f"🔐 <b>Via Tailscale:</b> <code>{html.escape(ts_url)}/#case/{html.escape(cid)}</code>")
     return "\n".join(parts)
 
 
