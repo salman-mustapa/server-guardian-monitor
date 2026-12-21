@@ -1950,39 +1950,61 @@ async function runSim(sc){
 
 function openAccountDrawer(){
   STATE.drawerMode = "account";
-  document.getElementById("dBadges").innerHTML = `<span class="tag tag-OK">Pengaturan Akun</span>`;
-  document.getElementById("dTitle").textContent = "Ubah Username & Password";
+  document.getElementById("dBadges").innerHTML = `<span class="tag tag-OK">Pengaturan akun</span><span class="tag tag-NEUTRAL mono">${esc(STATE.user || "operator")}</span>`;
+  document.getElementById("dTitle").textContent = "Pengaturan kredensial konsol";
   const sub = document.getElementById("dSub");
-  sub.textContent = "Perubahan langsung disimpan aman ke .env (chmod 600) & tercatat di Log Aktivitas.";
+  sub.textContent = "Ubah username atau password login Guardian SOC. Semua perubahan tercatat di Log Aktivitas.";
   sub.classList.remove("hidden");
   document.getElementById("dNewTabBtn").classList.add("hidden");
-  document.getElementById("dTabs").innerHTML = `<button class="dtab active" type="button">Kredensial Login</button>`;
+  document.getElementById("dTabs").innerHTML = `<button class="dtab active" type="button">Kredensial login</button>`;
   document.getElementById("dBody").innerHTML = `
-    <div style="max-width:460px">
-      <form id="acctForm" onsubmit="saveAccountCredentials(event)">
-        <div class="field">
-          <label for="acctNewUser">Username Baru (3–32 karakter: huruf, angka, . _ -)</label>
-          <input id="acctNewUser" value="${esc(STATE.user)}" minlength="3" maxlength="32" pattern="[A-Za-z0-9._-]{3,32}" required autocomplete="username">
-        </div>
-        <div class="field">
-          <label for="acctNewPass">Password Baru (opsional, minimal 10 karakter — kosongkan jika hanya ganti username)</label>
-          <input id="acctNewPass" type="password" minlength="10" placeholder="Kosongkan jika password tetap" autocomplete="new-password">
-        </div>
-        <div class="field">
-          <label for="acctNewPass2">Konfirmasi Password Baru</label>
-          <input id="acctNewPass2" type="password" placeholder="Ulangi password baru" autocomplete="new-password">
-        </div>
-        <div class="field" style="padding-top:8px;border-top:1px solid var(--line)">
-          <label for="acctCurPass">Password Saat Ini (wajib untuk verifikasi)</label>
-          <input id="acctCurPass" type="password" required placeholder="Masukkan password Anda sekarang" autocomplete="current-password">
-        </div>
-        <div style="display:flex;gap:8px;align-items:center;margin-top:12px">
-          <button class="btn btn-primary" type="submit">Simpan perubahan</button>
+    <div class="sub-hdr"><span>Informasi akun saat ini</span><span class="tag tag-OK">Aktif</span></div>
+    <table class="kv"><tbody>
+      <tr><th>Username aktif</th><td class="mono">${esc(STATE.user || "-")}</td></tr>
+      <tr><th>Hashing password</th><td class="mono">PBKDF2-HMAC-SHA256 (200.000 iterasi)</td></tr>
+      <tr><th>Proteksi sesi</th><td>Cookie <span class="mono">HttpOnly · SameSite=Strict · Secure (HTTPS)</span> + CSRF token</td></tr>
+      <tr><th>Penyimpanan</th><td class="mono">.env (chmod 600 · otomatis rotasi sesi saat ganti password)</td></tr>
+    </tbody></table>
+
+    <form id="acctForm" onsubmit="saveAccountCredentials(event)">
+      <div class="sub-hdr" style="border-top:1px solid var(--line)"><span>Ubah username &amp; password</span></div>
+      <table class="kv"><tbody>
+        <tr>
+          <th style="vertical-align:middle"><label for="acctNewUser">Username baru</label></th>
+          <td>
+            <input id="acctNewUser" class="inp" style="width:100%;max-width:340px" value="${esc(STATE.user)}" minlength="3" maxlength="32" pattern="[A-Za-z0-9._-]{3,32}" required autocomplete="username">
+            <div style="font-size:11.5px;color:var(--muted);margin-top:4px">3–32 karakter (huruf, angka, titik, underscore, atau tanda hubung).</div>
+          </td>
+        </tr>
+        <tr>
+          <th style="vertical-align:middle"><label for="acctNewPass">Password baru</label></th>
+          <td>
+            <input id="acctNewPass" class="inp" style="width:100%;max-width:340px" type="password" minlength="10" placeholder="Kosongkan jika password tetap" autocomplete="new-password">
+            <div style="font-size:11.5px;color:var(--muted);margin-top:4px">Opsional · minimal 10 karakter. Mengganti password otomatis memutus sesi di perangkat lain.</div>
+          </td>
+        </tr>
+        <tr>
+          <th style="vertical-align:middle"><label for="acctNewPass2">Konfirmasi password</label></th>
+          <td>
+            <input id="acctNewPass2" class="inp" style="width:100%;max-width:340px" type="password" placeholder="Ulangi password baru" autocomplete="new-password">
+          </td>
+        </tr>
+        <tr>
+          <th style="vertical-align:middle"><label for="acctCurPass">Password saat ini</label></th>
+          <td>
+            <input id="acctCurPass" class="inp" style="width:100%;max-width:340px" type="password" required placeholder="Wajib diisi untuk verifikasi" autocomplete="current-password">
+            <div style="font-size:11.5px;color:var(--muted);margin-top:4px">Verifikasi keamanan sebelum menulis perubahan ke <span class="mono">.env</span>.</div>
+          </td>
+        </tr>
+      </tbody></table>
+      <div class="pager" style="padding:12px 16px">
+        <div id="acctErr" class="err-msg" style="margin:0;min-height:0"></div>
+        <div style="display:flex;align-items:center;gap:8px;margin-left:auto">
           <button class="btn" type="button" onclick="closeDrawer()">Batal</button>
+          <button class="btn btn-primary" type="submit">Simpan perubahan</button>
         </div>
-        <div id="acctErr" class="err-msg"></div>
-      </form>
-    </div>
+      </div>
+    </form>
   `;
   openDrawerShell();
   setTimeout(() => { const el = document.getElementById("acctNewUser"); if(el) el.focus(); }, 40);
