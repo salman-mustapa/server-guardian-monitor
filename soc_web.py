@@ -217,6 +217,38 @@ def list_docker_containers_status() -> list[dict[str, str]]:
     return items
 
 
+def _sync_allow_rule_to_baseline(cfg: dict[str, Any], rule_type: str, value: str) -> None:
+    """Keep security-state.json baseline in sync when an analyst allowlists a port or container."""
+    if rule_type not in ("port", "container"):
+        return
+    try:
+        state_path = Path(cfg.get("sec_state_path") or sw.STATE_PATH)
+        state = sw.load_sec_state(state_path)
+        changed = False
+        if rule_type == "port" and value.isdigit():
+            p_i = int(value)
+            ports = set(state.get("known_listen_ports", []))
+            if p_i not in ports:
+                ports.add(p_i)
+                state["known_listen_ports"] = sorted(ports)
+                changed = True
+        elif rule_type == "container":
+            kc = dict(state.get("known_containers", {}))
+            if value not in kc:
+                cdet = sw.get_container_details(value)
+                img = str(cdet.get("image") or "allowlisted")
+                kc[value] = img
+                state["known_containers"] = kc
+                meta = dict(state.get("container_meta", {}))
+                meta[value] = {"image": img, "first_seen": time.time()}
+                state["container_meta"] = meta
+                changed = True
+        if changed:
+            sw.save_sec_state(state_path, state)
+    except Exception:
+        pass
+
+
 def trigger_simulation_case(
     store: soc_engine.SocStore,
     cfg: dict[str, Any],
@@ -569,6 +601,7 @@ class GuardianSocHandler(BaseHTTPRequestHandler):
                     "daemon": daemon_st,
                     "quarantine_count": len(q_items),
                     "paused_count": paused_count,
+                    "policy_count": int(stats.get("policy_block_count", 0)) + int(stats.get("policy_allow_count", 0)),
                 }
             )
             return
@@ -577,9 +610,19 @@ class GuardianSocHandler(BaseHTTPRequestHandler):
             q = (qs.get("q") or [""])[0]
             sev = (qs.get("severity") or [""])[0]
             cat = (qs.get("category") or [""])[0]
+            verd = (qs.get("verdict") or [""])[0]
             sim = (qs.get("sim") or ["1"])[0] != "0"
-            items = self.server.store.list_incidents(limit=500, severity=sev, category=cat, query=q, include_simulated=sim)
+            items = self.server.store.list_incidents(
+                limit=500, severity=sev, category=cat, query=q, include_simulated=sim, verdict=verd
+            )
             self._send_json({"ok": True, "incidents": items})
+            return
+
+        if path == "/api/policies":
+            mode = (qs.get("mode") or [""])[0]
+            rtype = (qs.get("type") or [""])[0]
+            items = self.server.store.list_policy_rules(mode=mode, rule_type=rtype)
+            self._send_json({"ok": True, "policies": items})
             return
 
         if path.startswith("/api/incidents/") and path.endswith("/markdown"):
@@ -638,7 +681,8 @@ class GuardianSocHandler(BaseHTTPRequestHandler):
                 sl["payload_analysis"] = soc_engine.analyze_payload_forensics(
                     inc["cmdline"], store=self.server.store, allow_geo_network=False
                 )
-            self._send_json({"ok": True, "incident": inc})
+            suggested = self.server.store.suggest_case_indicators(inc)
+            self._send_json({"ok": True, "incident": inc, "suggested_indicators": suggested})
             return
 
         if path == "/api/containment":
@@ -874,6 +918,166 @@ class GuardianSocHandler(BaseHTTPRequestHandler):
             if ok:
                 self.server.store.log_audit(sess["user"], "RESOLVE_CASE", cid, f"resolved={val}")
             self._send_json({"ok": ok})
+            return
+
+        if path.startswith("/api/incidents/") and path.endswith("/triage"):
+            cid = urllib.parse.unquote(path[len("/api/incidents/") : -len("/triage")])
+            inc = self.server.store.get_incident(cid)
+            if not inc:
+                self._send_json({"error": "Case tidak ditemukan"}, status=404)
+                return
+            body = self._read_json_body()
+            verdict = str(body.get("verdict") or "UNDEFINED").strip().upper()
+            resolved = bool(body.get("resolved", True))
+            note = str(body.get("note") or "").strip()
+            policy_actions = body.get("policy_actions") or []
+            if verdict not in soc_engine.VALID_VERDICTS:
+                self._send_json({"error": f"Verdict tidak valid: {verdict}"}, status=400)
+                return
+            if not isinstance(policy_actions, list):
+                self._send_json({"error": "Format policy_actions tidak valid"}, status=400)
+                return
+
+            # Strict Verdict-to-Policy Enforcement (never allowlist True Positive or blocklist False Positive!)
+            validated_actions: list[tuple[str, str, str, str]] = []
+            for act in policy_actions[:10]:
+                if not isinstance(act, dict):
+                    continue
+                rmode = str(act.get("mode") or "").strip().upper()
+                rtype = str(act.get("rule_type") or "").strip().lower()
+                rval = str(act.get("value") or "").strip()
+                rreason = str(act.get("reason") or note or f"Triage {cid} ({verdict})").strip()
+                if rmode == "ALLOW" and verdict != "FALSE_POSITIVE":
+                    self._send_json(
+                        {"error": "Exclusion (ALLOW) hanya boleh dibuat jika Verdict = False Positive!"},
+                        status=400,
+                    )
+                    return
+                if rmode == "BLOCK" and verdict != "TRUE_POSITIVE":
+                    self._send_json(
+                        {"error": "Blocklist (BLOCK) hanya boleh dibuat jika Verdict = True Positive!"},
+                        status=400,
+                    )
+                    return
+                try:
+                    nm, nt, nv = soc_engine.validate_policy_rule(rmode, rtype, rval)
+                    validated_actions.append((nm, nt, nv, rreason))
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, status=400)
+                    return
+
+            self.server.store.set_verdict(cid, verdict, resolved=resolved, note=note, actor=sess["user"])
+            applied: list[dict[str, Any]] = []
+            for nm, nt, nv, rreason in validated_actions:
+                rec = self.server.store.add_policy_rule(
+                    nm, nt, nv, case_id=cid, reason=rreason, created_by=sess["user"]
+                )
+                applied.append(rec)
+                if nm == "ALLOW":
+                    _sync_allow_rule_to_baseline(self.server.cfg, nt, nv)
+                self.server.store.log_audit(
+                    sess["user"],
+                    f"ADD_POLICY_{nm}",
+                    f"{nt}:{nv}",
+                    f"case={cid}; {rreason}",
+                )
+
+            self.server.store.log_audit(
+                sess["user"],
+                "TRIAGE_CASE",
+                cid,
+                f"verdict={verdict}, resolved={resolved}, policies={len(applied)}",
+            )
+            self._send_json(
+                {
+                    "ok": True,
+                    "incident": self.server.store.get_incident(cid),
+                    "applied_policies": applied,
+                }
+            )
+            return
+
+        if path.startswith("/api/incidents/") and path.endswith("/mitigate"):
+            cid = urllib.parse.unquote(path[len("/api/incidents/") : -len("/mitigate")])
+            inc = self.server.store.get_incident(cid)
+            if not inc:
+                self._send_json({"error": "Case tidak ditemukan"}, status=404)
+                return
+            body = self._read_json_body()
+            action = str(body.get("action") or "").strip().lower()
+            if action == "kill_pid":
+                pid = str(inc.get("pid") or "").strip()
+                if not pid.isdigit():
+                    self._send_json({"error": "Kasus ini tidak memiliki PID aktif"}, status=400)
+                    return
+                ok, msg, _ = sw.try_kill_process(pid)
+                self.server.store.log_audit(sess["user"], "MITIGATE_KILL_PID", f"{cid}:PID={pid}", msg)
+                self._send_json({"ok": ok, "message": msg})
+                return
+            if action == "pause_container":
+                cname = str(inc.get("container_name") or "").strip()
+                if not cname or not re.match(r"^[a-zA-Z0-9_.-]{1,64}$", cname):
+                    self._send_json({"error": "Kasus ini tidak memiliki container valid"}, status=400)
+                    return
+                ok, msg = soc_engine.safe_contain_container(cname, isolate_network=False)
+                self.server.store.log_audit(sess["user"], "MITIGATE_PAUSE_CONTAINER", f"{cid}:{cname}", msg)
+                self._send_json({"ok": ok, "message": msg})
+                return
+            if action == "unpause_container":
+                cname = str(inc.get("container_name") or "").strip()
+                if not cname or not re.match(r"^[a-zA-Z0-9_.-]{1,64}$", cname):
+                    self._send_json({"error": "Kasus ini tidak memiliki container valid"}, status=400)
+                    return
+                out = soc_engine.run_cmd_safe(["docker", "unpause", cname], timeout=8)
+                ok = cname in out
+                msg = f"Container {cname} dilanjutkan (unpaused)" if ok else (out or "Gagal unpause container")
+                self.server.store.log_audit(sess["user"], "MITIGATE_UNPAUSE_CONTAINER", f"{cid}:{cname}", msg)
+                self._send_json({"ok": ok, "message": msg})
+                return
+            self._send_json({"error": f"Aksi mitigasi tidak dikenal: {action}"}, status=400)
+            return
+
+        if path == "/api/policies":
+            body = self._read_json_body()
+            mode = str(body.get("mode") or "").strip().upper()
+            rtype = str(body.get("rule_type") or "").strip().lower()
+            val = str(body.get("value") or "").strip()
+            reason = str(body.get("reason") or "").strip()
+            case_id = str(body.get("case_id") or "").strip()
+            try:
+                rec = self.server.store.add_policy_rule(
+                    mode, rtype, val, case_id=case_id, reason=reason, created_by=sess["user"]
+                )
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+                return
+            if rec.get("mode") == "ALLOW":
+                _sync_allow_rule_to_baseline(self.server.cfg, rec["rule_type"], rec["value"])
+            self.server.store.log_audit(
+                sess["user"],
+                f"ADD_POLICY_{rec.get('mode', mode)}",
+                f"{rec.get('rule_type', rtype)}:{rec.get('value', val)}",
+                reason or "Manual policy rule",
+            )
+            self._send_json({"ok": True, "policy": rec})
+            return
+
+        if path.startswith("/api/policies/") and path.endswith("/delete"):
+            raw_id = path[len("/api/policies/") : -len("/delete")].strip("/")
+            if not raw_id.isdigit():
+                self._send_json({"error": "ID policy tidak valid"}, status=400)
+                return
+            removed = self.server.store.delete_policy_rule(int(raw_id))
+            if not removed:
+                self._send_json({"error": "Policy tidak ditemukan"}, status=404)
+                return
+            self.server.store.log_audit(
+                sess["user"],
+                "DELETE_POLICY",
+                f"{removed['mode']}:{removed['rule_type']}:{removed['value']}",
+                f"id={raw_id}",
+            )
+            self._send_json({"ok": True, "deleted": removed})
             return
 
         if path == "/api/simulations/clear":

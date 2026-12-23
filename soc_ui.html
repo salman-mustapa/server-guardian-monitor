@@ -378,6 +378,11 @@ table.log-tbl tr:hover td{background:var(--hover)}
           Threat intel
           <span id="cntIoc" class="nav-cnt">0</span>
         </button>
+        <button class="nav-btn" data-sec="policies">
+          <svg class="ic" viewBox="0 0 24 24"><path d="M12 3l7 4v5c0 4.5-3 8.5-7 9.8-4-1.3-7-5.3-7-9.8V7l7-4z"/><path d="M9 12l2 2 4-4"/></svg>
+          Policies (Block/Allow)
+          <span id="cntPol" class="nav-cnt">0</span>
+        </button>
         <button class="nav-btn" data-sec="audit">
           <svg class="ic" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/></svg>
           Log aktivitas
@@ -431,6 +436,14 @@ table.log-tbl tr:hover td{background:var(--hover)}
               <option value="DOCKER">Container Docker</option>
               <option value="PRIVILEGE">Privilege escalation</option>
               <option value="PERSISTENCE">Integritas file (FIM)</option>
+              <option value="BLOCKLIST">Local blocklist match</option>
+            </select>
+            <select id="verdictFilter" class="sel" onchange="setPage('incidents',1)">
+              <option value="">Semua verdict</option>
+              <option value="UNDEFINED">Belum dinilai</option>
+              <option value="TRUE_POSITIVE">True Positive</option>
+              <option value="FALSE_POSITIVE">False Positive</option>
+              <option value="SUSPICIOUS">Mencurigakan</option>
             </select>
           </div>
           <div class="tbl-wrap">
@@ -551,7 +564,58 @@ table.log-tbl tr:hover td{background:var(--hover)}
         </div>
       </section>
 
-      <!-- 5. LOG AKTIVITAS -->
+      <!-- 5. POLICIES (BLOCKLIST & EXCLUSIONS) -->
+      <section id="sec-policies" class="hidden">
+        <div class="page-head">
+          <div>
+            <h2>Policies — Blocklist &amp; Exclusions</h2>
+            <p>Kelola aturan blokir otomatis (True Positive) dan pengecualian spesifik (False Positive). Tetap bisa diubah meski Anti-Tamper Lock (+i) aktif.</p>
+          </div>
+          <button class="btn btn-primary" type="button" onclick="openAddPolicyDrawer()">+ Tambah rule</button>
+        </div>
+        <div class="sheet">
+          <div class="toolbar">
+            <div class="lsearch">
+              <svg class="ic" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+              <input id="qPol" type="search" placeholder="Live search nilai, SHA-256, IP, port, container, alasan..." oninput="onPageSearch('policies', this.value)">
+              <button class="xbtn hidden" id="qPolX" type="button" onclick="clearPageSearch('policies')">×</button>
+            </div>
+            <div class="seg" id="polModeSeg">
+              <button type="button" class="active" data-pm="">Semua</button>
+              <button type="button" data-pm="BLOCK">Blocklist</button>
+              <button type="button" data-pm="ALLOW">Exclusions</button>
+            </div>
+            <select id="polTypeFilter" class="sel" onchange="setPage('policies',1)">
+              <option value="">Semua tipe</option>
+              <option value="sha256">SHA-256</option>
+              <option value="ip">IP</option>
+              <option value="domain">Domain</option>
+              <option value="port">Port</option>
+              <option value="container">Container</option>
+              <option value="container_image">Container Image</option>
+              <option value="path">Path</option>
+              <option value="cmdline">Command</option>
+            </select>
+          </div>
+          <div class="tbl-wrap">
+            <table class="data">
+              <thead>
+                <tr>
+                  <th>Mode &amp; tipe</th>
+                  <th>Nilai target</th>
+                  <th>Kasus &amp; alasan</th>
+                  <th style="text-align:right">Hit</th>
+                  <th style="text-align:right">Tindakan</th>
+                </tr>
+              </thead>
+              <tbody id="polBody"></tbody>
+            </table>
+          </div>
+          <div id="polPager" class="pager"></div>
+        </div>
+      </section>
+
+      <!-- 6. LOG AKTIVITAS -->
       <section id="sec-audit" class="hidden">
         <div class="page-head">
           <div>
@@ -613,18 +677,22 @@ const STATE = {
   activeSec: "incidents",
   sevFilter: "",
   contState: "",
-  search: { incidents: "", containers: "", quarantine: "", audit: "" },
-  page: { incidents: 1, containers: 1, quarantine: 1, audit: 1 },
-  perPage: { incidents: 10, containers: 10, quarantine: 10, audit: 10 },
+  polMode: "",
+  search: { incidents: "", containers: "", quarantine: "", policies: "", audit: "" },
+  page: { incidents: 1, containers: 1, quarantine: 1, policies: 1, audit: 1 },
+  perPage: { incidents: 10, containers: 10, quarantine: 10, policies: 10, audit: 10 },
   incidents: [],
   containers: [],
   quarantined: [],
+  policies: [],
   auditEvents: [],
   stats: {},
   daemon: {},
   drawerMode: null,
   drawerTab: "",
   currentCase: null,
+  currentSuggested: { block: [], allow: [] },
+  triageVerdict: "UNDEFINED",
   currentCont: null,
   currentQuar: null,
   currentSummaryTxt: "",
@@ -645,6 +713,16 @@ function esc(s){
   return String(s ?? "").replace(/[&<>"']/g, m => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[m]));
 }
 function sevLabel(s){ return ({CRITICAL:"Kritis",HIGH:"Tinggi",MEDIUM:"Sedang",INFO:"Info"}[s] || s); }
+function verdictTag(v){
+  const k = String(v || "UNDEFINED").toUpperCase();
+  if(k === "TRUE_POSITIVE") return `<span class="tag tag-CRITICAL">True Positive</span>`;
+  if(k === "FALSE_POSITIVE") return `<span class="tag tag-SIM">False Positive</span>`;
+  if(k === "SUSPICIOUS") return `<span class="tag tag-HIGH">Mencurigakan</span>`;
+  return "";
+}
+function verdictLabel(v){
+  return ({TRUE_POSITIVE:"True Positive (Ancaman)",FALSE_POSITIVE:"False Positive (Aman)",SUSPICIOUS:"Mencurigakan",UNDEFINED:"Belum dinilai"}[String(v||"UNDEFINED").toUpperCase()] || "Belum dinilai");
+}
 function stageLabel(s){
   return ({ORIGIN:"Asal serangan",SCOPE:"Lingkup",EXECUTION:"Eksekusi",NETWORK:"Jaringan",DETECTION:"Deteksi",MITIGATION:"Mitigasi"}[s] || s);
 }
@@ -719,13 +797,14 @@ document.querySelectorAll(".nav-btn").forEach(b => {
 function switchSection(sec){
   STATE.activeSec = sec;
   document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.sec === sec));
-  ["incidents","containers","quarantine","intel","audit"].forEach(id => {
+  ["incidents","containers","quarantine","intel","policies","audit"].forEach(id => {
     document.getElementById("sec-" + id).classList.toggle("hidden", id !== sec);
   });
   const gs = document.getElementById("globalSearch");
   gs.value = STATE.search[sec] || "";
   syncGlobalChrome();
   if(sec === "containers" || sec === "quarantine") loadContainment();
+  if(sec === "policies") loadPolicies();
   if(sec === "audit") loadAudit();
   renderCurrentSection();
 }
@@ -745,7 +824,7 @@ document.getElementById("gClr").addEventListener("click", () => {
   if(STATE.activeSec in STATE.search) clearPageSearch(STATE.activeSec);
 });
 
-const SEARCH_MAP = { incidents: "qInc", containers: "qCont", quarantine: "qQuar", audit: "qAudit" };
+const SEARCH_MAP = { incidents: "qInc", containers: "qCont", quarantine: "qQuar", policies: "qPol", audit: "qAudit" };
 function onPageSearch(sec, val, fromGlobal=false){
   STATE.search[sec] = val;
   STATE.page[sec] = 1;
@@ -780,6 +859,13 @@ document.querySelectorAll("#contStateSeg button").forEach(b => {
     STATE.contState = b.dataset.st;
     document.querySelectorAll("#contStateSeg button").forEach(x => x.classList.toggle("active", x === b));
     setPage("containers", 1);
+  });
+});
+document.querySelectorAll("#polModeSeg button").forEach(b => {
+  b.addEventListener("click", () => {
+    STATE.polMode = b.dataset.pm;
+    document.querySelectorAll("#polModeSeg button").forEach(x => x.classList.toggle("active", x === b));
+    setPage("policies", 1);
   });
 });
 
@@ -818,6 +904,7 @@ function renderSection(sec){
   if(sec === "incidents") renderIncidents();
   else if(sec === "containers") renderContainers();
   else if(sec === "quarantine") renderQuarantine();
+  else if(sec === "policies") renderPolicies();
   else if(sec === "audit") renderAudit();
 }
 
@@ -826,10 +913,11 @@ function renderSection(sec){
 // ============================================================================
 
 async function refreshAll(){
-  const [ov, inc, cont] = await Promise.all([
+  const [ov, inc, cont, pol] = await Promise.all([
     api("/api/overview"),
     api("/api/incidents?sim=0"),
     api("/api/containment"),
+    api("/api/policies"),
   ]);
   STATE.user = ov.user || STATE.user;
   STATE.csrf = ov.csrf || STATE.csrf;
@@ -840,11 +928,20 @@ async function refreshAll(){
   STATE.incidents = inc.incidents || [];
   STATE.containers = cont.containers || [];
   STATE.quarantined = cont.quarantined || [];
+  STATE.policies = pol.policies || [];
   renderRail(ov);
   renderMetrics(ov);
   renderTiSources(ov.stats || {});
   renderCurrentSection();
   if(STATE.activeSec === "audit") await loadAudit();
+}
+
+async function loadPolicies(){
+  const d = await api("/api/policies");
+  STATE.policies = d.policies || [];
+  const el = document.getElementById("cntPol");
+  if(el) el.textContent = STATE.policies.length;
+  renderPolicies();
 }
 
 async function loadContainment(){
@@ -871,6 +968,8 @@ function renderRail(ov){
   cCnt.classList.toggle("warn", ov.paused_count > 0);
   document.getElementById("cntQuar").textContent = ov.quarantine_count || 0;
   document.getElementById("cntIoc").textContent = s.threat_intel_iocs || 0;
+  const pEl = document.getElementById("cntPol");
+  if(pEl) pEl.textContent = ov.policy_count ?? STATE.policies.length;
 
   const rows = [
     ["Kernel inotify", d.inotify_active ? "on" : "off"],
@@ -923,15 +1022,18 @@ function renderMetrics(ov){
 function renderIncidents(){
   const q = (STATE.search.incidents || "").trim().toLowerCase();
   const cat = document.getElementById("catFilter").value.toUpperCase();
+  const vfEl = document.getElementById("verdictFilter");
+  const verd = vfEl ? vfEl.value.toUpperCase() : "";
   const sev = STATE.sevFilter;
 
   const filtered = STATE.incidents.filter(r => {
     if(r.is_simulated) return false;
     if(sev && r.severity !== sev) return false;
     if(cat && !String(r.category || "").toUpperCase().includes(cat)) return false;
+    if(verd && String(r.verdict || "UNDEFINED").toUpperCase() !== verd) return false;
     if(q){
       const g = r.source_geo || {};
-      const hay = [r.case_id, r.title, r.category, r.mitre_id, r.mitre_name, r.source_ip, r.dest_ip, r.container_name, r.user_name, r.cmdline, r.mitigation_status, g.country, g.city, g.isp].join(" ").toLowerCase();
+      const hay = [r.case_id, r.title, r.category, r.mitre_id, r.mitre_name, r.source_ip, r.dest_ip, r.container_name, r.user_name, r.cmdline, r.mitigation_status, r.verdict, g.country, g.city, g.isp].join(" ").toLowerCase();
       if(!hay.includes(q)) return false;
     }
     return true;
@@ -956,6 +1058,7 @@ function renderIncidents(){
             <div style="min-width:0">
               <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-weight:600">
                 <span class="tag tag-${esc(r.severity)}">${esc(sevLabel(r.severity))}</span>
+                ${verdictTag(r.verdict)}
                 ${r.is_simulated ? `<span class="tag tag-SIM">Simulasi</span>` : ""}
                 ${r.resolved ? `<span class="tag tag-OK">Selesai</span>` : ""}
                 <span>${esc(r.title.replace(/^\[SIMULASI\]\s*/i, ""))}</span>
@@ -1032,6 +1135,44 @@ function renderQuarantine(){
     </tr>`).join("");
   }
   renderPager("quarPager", "quarantine", pg);
+}
+
+function renderPolicies(){
+  const q = (STATE.search.policies || "").trim().toLowerCase();
+  const pm = STATE.polMode;
+  const ptEl = document.getElementById("polTypeFilter");
+  const pt = ptEl ? ptEl.value.toLowerCase() : "";
+  const filtered = STATE.policies.filter(p => {
+    if(pm && p.mode !== pm) return false;
+    if(pt && p.rule_type !== pt) return false;
+    if(q && !`${p.mode} ${p.rule_type} ${p.value} ${p.case_id} ${p.reason} ${p.created_by}`.toLowerCase().includes(q)) return false;
+    return true;
+  });
+  const pg = paginate(filtered, "policies");
+  const tb = document.getElementById("polBody");
+  if(!pg.slice.length){
+    tb.innerHTML = `<tr><td colspan="5"><div class="empty"><strong>Belum ada aturan policy</strong>Tambahkan Blocklist dari kasus True Positive atau Exclusion dari kasus False Positive.</div></td></tr>`;
+  }else{
+    tb.innerHTML = pg.slice.map(p => {
+      const isBlk = p.mode === "BLOCK";
+      return `<tr>
+        <td style="white-space:nowrap">
+          <span class="tag ${isBlk ? 'tag-CRITICAL' : 'tag-SIM'}">${isBlk ? 'BLOCKLIST' : 'EXCLUSION'}</span>
+          <span class="tag tag-NEUTRAL mono">${esc(String(p.rule_type || "").toUpperCase())}</span>
+        </td>
+        <td class="mono" style="word-break:break-all;max-width:340px"><b>${esc(p.value)}</b></td>
+        <td>
+          <div>${esc(p.reason || "-")}</div>
+          <div class="mono" style="font-size:11px;color:var(--muted)">${p.case_id ? `Kasus: ${esc(p.case_id)} · ` : ""}oleh ${esc(p.created_by || "-")} · ${esc(String(p.created_at || "").slice(0, 16))}</div>
+        </td>
+        <td class="mono" style="text-align:right;white-space:nowrap">${Number(p.hit_count || 0)}x</td>
+        <td style="text-align:right;white-space:nowrap">
+          <button class="btn btn-sm btn-danger" onclick="deletePolicy(${Number(p.id)}, '${esc(p.mode)}', '${esc(p.value)}')">Cabut</button>
+        </td>
+      </tr>`;
+    }).join("");
+  }
+  renderPager("polPager", "policies", pg);
 }
 
 function renderAudit(){
@@ -1495,9 +1636,10 @@ function renderCaseTab(r, tab, containerKey){
     `;
   }
 
-  // Tab: Tindakan (Flat Action Table — Zero Card Clutter)
+  // Tab: Verdict & Tindakan (SentinelOne Triage + Contextual Blocklist/Exclusion + Live Mitigate)
   STATE.currentSummaryTxt = [
     `Case: ${r.case_id} (${sevLabel(r.severity)})`,
+    `Verdict: ${verdictLabel(r.verdict)}`,
     `Waktu: ${r.created_at}`,
     `Judul: ${r.title}`,
     `MITRE: ${r.mitre_id} - ${r.mitre_name}`,
@@ -1507,25 +1649,93 @@ function renderCaseTab(r, tab, containerKey){
     `Command: ${r.cmdline || "-"}`,
   ].join("\n");
 
+  const curV = STATE.triageVerdict || r.verdict || "UNDEFINED";
+  const sug = STATE.currentSuggested || { block: [], allow: [] };
+  const cands = curV === "TRUE_POSITIVE" ? (sug.block || []) : (curV === "FALSE_POSITIVE" ? (sug.allow || []) : []);
+  const polHdr = curV === "TRUE_POSITIVE"
+    ? `<span style="color:var(--red)">Tambahkan ke Blocklist Aktif (Auto-Kill / Auto-Karantina / Auto-Pause)</span>`
+    : (curV === "FALSE_POSITIVE"
+      ? `<span style="color:var(--blue)">Tambahkan ke Exclusion / Allowlist Spesifik (Pengecualian Aman)</span>`
+      : `<span>Kebijakan Otomatis</span>`);
+
+  const polRowsHtml = curV === "TRUE_POSITIVE" || curV === "FALSE_POSITIVE"
+    ? (cands.length
+        ? cands.map((c, idx) => `
+          <tr>
+            <td style="width:30px"><input type="checkbox" class="triage-pol-chk" data-idx="${idx}" id="tpol_${idx}"></td>
+            <td style="width:110px"><span class="tag ${curV==='TRUE_POSITIVE'?'tag-CRITICAL':'tag-SIM'} mono">${esc(c.rule_type.toUpperCase())}</span></td>
+            <td class="mono" style="word-break:break-all"><label for="tpol_${idx}" style="cursor:pointer"><b>${esc(c.value)}</b><div style="font-family:var(--sans);font-size:11.5px;color:var(--muted)">${esc(c.label)}</div></label></td>
+          </tr>`).join("")
+        : `<tr><td colspan="3" style="color:var(--muted);padding:10px 12px">Tidak ada indikator otomatis yang memenuhi guardrail keamanan pada kasus ini. Anda dapat menambah rule manual di tab <b>Policies</b>.</td></tr>`)
+    : `<tr><td colspan="3" style="color:var(--muted);padding:10px 12px">Pilih <b>True Positive</b> untuk memasukkan indikator ke <b>Blocklist</b>, atau pilih <b>False Positive</b> untuk memasukkan ke <b>Exclusion</b>. Menandai selesai saja tidak akan membuat pengecualian.</td></tr>`;
+
+  const hasPid = r.pid && /^\d+$/.test(String(r.pid));
+
   return `
+    <div class="sub-hdr">
+      <span>1. Analisa Verdict &amp; Policy (Triage)</span>
+      <span>${verdictTag(r.verdict) || `<span class="tag tag-NEUTRAL">Belum dinilai</span>`}</span>
+    </div>
+    <table class="kv"><tbody>
+      <tr>
+        <th style="vertical-align:middle">Verdict Analis</th>
+        <td>
+          <div class="seg" style="flex-wrap:wrap;height:auto">
+            <button type="button" class="${curV==='UNDEFINED'?'active':''}" onclick="setTriageVerdict('UNDEFINED')">Belum dinilai</button>
+            <button type="button" class="${curV==='TRUE_POSITIVE'?'active':''}" onclick="setTriageVerdict('TRUE_POSITIVE')">True Positive</button>
+            <button type="button" class="${curV==='FALSE_POSITIVE'?'active':''}" onclick="setTriageVerdict('FALSE_POSITIVE')">False Positive</button>
+            <button type="button" class="${curV==='SUSPICIOUS'?'active':''}" onclick="setTriageVerdict('SUSPICIOUS')">Mencurigakan</button>
+          </div>
+          <div style="font-size:11.5px;color:var(--muted);margin-top:5px">
+            ${curV==='TRUE_POSITIVE' ? 'Ancaman nyata: indikator terpilih akan masuk <b>Local Blocklist</b> &amp; Threat Intel (tidak pernah di-allowlist).' : (curV==='FALSE_POSITIVE' ? 'Aktivitas sah/aman: hanya indikator spesifik yang Anda centang yang masuk <b>Exclusion</b>.' : 'Tentukan apakah insiden ini serangan nyata atau aktivitas sah.')}
+          </div>
+        </td>
+      </tr>
+      <tr>
+        <th style="vertical-align:middle">Catatan Analis</th>
+        <td><input id="triageNote" class="inp" style="width:100%" value="${esc(r.verdict_note || '')}" placeholder="Contoh: Container aplikasi internal port 8080 / Payload C2 dikonfirmasi berbahaya..."></td>
+      </tr>
+      <tr>
+        <th style="vertical-align:middle">Status Kasus</th>
+        <td>
+          <label class="chk"><input type="checkbox" id="triageResolved" ${r.resolved || curV !== 'UNDEFINED' ? 'checked' : ''}> Tandai kasus sebagai <b>Selesai (Resolved)</b></label>
+          ${r.verdict_by ? `<div style="font-size:11.5px;color:var(--muted);margin-top:4px">Terakhir ditinjau oleh <b>${esc(r.verdict_by)}</b> pada ${esc(r.verdict_at || '-')}</div>` : ''}
+        </td>
+      </tr>
+    </tbody></table>
+
+    <div class="sub-hdr" style="border-top:1px solid var(--line)">${polHdr}</div>
+    <table class="data"><tbody>${polRowsHtml}</tbody></table>
+    <div class="pager" style="padding:10px 14px">
+      <div id="triageErr" class="err-msg" style="margin:0;min-height:0"></div>
+      <div style="display:flex;gap:8px;margin-left:auto">
+        <button class="btn btn-primary" type="button" onclick="submitCaseTriage('${esc(r.case_id)}')">Simpan Verdict &amp; Terapkan</button>
+      </div>
+    </div>
+
+    <div class="sub-hdr" style="border-top:1px solid var(--line)"><span>2. Mitigasi Langsung &amp; Aksi Cepat</span></div>
     <table class="data">
       <thead><tr><th>Tindakan</th><th>Keterangan</th><th style="text-align:right">Aksi</th></tr></thead>
       <tbody>
+        ${hasPid ? `
         <tr>
-          <td><b>Status investigasi</b></td>
-          <td>Ubah status setelah Anda memastikan akar penyebab sudah aman.</td>
-          <td style="text-align:right"><button class="btn btn-sm ${r.resolved?'':'btn-ok'}" onclick="toggleResolve('${esc(r.case_id)}',${!r.resolved})">${r.resolved?'Buka kembali':'Tandai selesai'}</button></td>
-        </tr>
+          <td><b>Hentikan Proses (PID ${esc(r.pid)})</b></td>
+          <td>Kirim SIGSTOP → SIGKILL secara aman ke proses pemicu jika masih aktif.</td>
+          <td style="text-align:right"><button class="btn btn-sm btn-danger" onclick="mitigateCase('${esc(r.case_id)}','kill_pid')">Kill PID</button></td>
+        </tr>` : ""}
         ${r.container_name ? `
         <tr>
-          <td><b>Log container (${esc(r.container_name)})</b></td>
-          <td>Buka log live container pelaku langsung di sidebar ini.</td>
-          <td style="text-align:right"><button class="btn btn-sm" onclick="openContainerDrawer('${esc(r.container_name)}')">Buka log</button></td>
+          <td><b>Isolasi Container (${esc(r.container_name)})</b></td>
+          <td>Bekukan sementara (pause) container pelaku tanpa memutus jaringan Host OS.</td>
+          <td style="text-align:right;white-space:nowrap">
+            <button class="btn btn-sm btn-danger" onclick="mitigateCase('${esc(r.case_id)}','pause_container')">Pause</button>
+            <button class="btn btn-sm btn-ok" onclick="mitigateCase('${esc(r.case_id)}','unpause_container')">Unpause</button>
+          </td>
         </tr>
         <tr>
-          <td><b>Unpause container</b></td>
-          <td>Lanjutkan kembali container bila sebelumnya dibekukan otomatis.</td>
-          <td style="text-align:right"><button class="btn btn-sm btn-ok" onclick="unpauseC('${esc(r.container_name)}')">Unpause</button></td>
+          <td><b>Log container (${esc(r.container_name)})</b></td>
+          <td>Buka log live container langsung di sidebar ini.</td>
+          <td style="text-align:right"><button class="btn btn-sm" onclick="openContainerDrawer('${esc(r.container_name)}')">Buka log</button></td>
         </tr>` : ""}
         <tr>
           <td><b>Salin ringkasan insiden</b></td>
@@ -1598,6 +1808,8 @@ async function openIncidentDrawer(caseId){
   try{
     const d = await api("/api/incidents/" + encodeURIComponent(caseId));
     STATE.currentCase = d.incident;
+    STATE.currentSuggested = d.suggested_indicators || { block: [], allow: [] };
+    STATE.triageVerdict = (d.incident && d.incident.verdict) || "UNDEFINED";
     renderIncidents();
     const r = STATE.currentCase;
     const nt = document.getElementById("dNewTabBtn");
@@ -1607,6 +1819,7 @@ async function openIncidentDrawer(caseId){
     document.getElementById("dBadges").innerHTML = `
       <span class="tag tag-${esc(r.severity)}">${esc(sevLabel(r.severity))}</span>
       <button type="button" class="tag tag-NEUTRAL mono" style="cursor:pointer" onclick="copyText('${esc(r.case_id)}','Case ID tersalin')">${esc(r.case_id)}</button>
+      ${verdictTag(r.verdict)}
       ${r.is_simulated ? `<span class="tag tag-SIM">Simulasi</span>` : ""}
       ${r.resolved ? `<span class="tag tag-OK">Selesai</span>` : `<span class="tag tag-HIGH">Perlu tinjauan</span>`}
     `;
@@ -1619,7 +1832,7 @@ async function openIncidentDrawer(caseId){
       ["graph", "Storyline graph"],
       ["forensics", "Data & forensik"],
       ["logs", "Log korelasi"],
-      ["actions", "Tindakan"],
+      ["actions", "Verdict & tindakan"],
     ], "graph");
     renderDrawerBody();
   }catch(err){
@@ -1765,6 +1978,8 @@ async function openStandaloneCase(){
   const uLbl = document.getElementById("topUserLbl");
   if(uLbl && STATE.user) uLbl.textContent = STATE.user;
   STATE.currentCase = d.incident;
+  STATE.currentSuggested = d.suggested_indicators || { block: [], allow: [] };
+  STATE.triageVerdict = (d.incident && d.incident.verdict) || "UNDEFINED";
   STATE.gZoom = 1; STATE.gPanX = 18; STATE.gPanY = 18;
   STATE.drawerTab = STATE.drawerTab || "graph";
   renderStandaloneBody();
@@ -1776,11 +1991,12 @@ function renderStandaloneBody(){
   document.getElementById("stBadges").innerHTML = `
     <span class="tag tag-${esc(r.severity)}">${esc(sevLabel(r.severity))}</span>
     <span class="tag tag-NEUTRAL mono">${esc(r.case_id)}</span>
+    ${verdictTag(r.verdict)}
     ${r.is_simulated ? `<span class="tag tag-SIM">Simulasi</span>` : ""}
     ${r.resolved ? `<span class="tag tag-OK">Selesai</span>` : `<span class="tag tag-HIGH">Perlu tinjauan</span>`}
     <strong style="font-size:15px">${esc(r.title.replace(/^\[SIMULASI\]\s*/i, ""))}</strong>
   `;
-  const tabs = [["graph","Storyline graph"],["forensics","Data & forensik"],["logs","Log korelasi"],["actions","Tindakan"]];
+  const tabs = [["graph","Storyline graph"],["forensics","Data & forensik"],["logs","Log korelasi"],["actions","Verdict & tindakan"]];
   const cur = tabs.some(t => t[0] === STATE.drawerTab) ? STATE.drawerTab : "graph";
   STATE.drawerTab = cur;
   document.getElementById("stBody").innerHTML = `
@@ -1802,6 +2018,147 @@ async function toggleResolve(cid, val){
   if(IS_STANDALONE){ await openStandaloneCase(); return; }
   await refreshAll();
   if(STATE.currentCase && STATE.currentCase.case_id === cid) await openIncidentDrawer(cid);
+}
+
+function setTriageVerdict(v){
+  STATE.triageVerdict = v;
+  rerenderCase();
+}
+
+async function submitCaseTriage(cid){
+  const errEl = document.getElementById("triageErr");
+  if(errEl) errEl.textContent = "";
+  const verdict = STATE.triageVerdict || "UNDEFINED";
+  const resolved = !!document.getElementById("triageResolved")?.checked;
+  const note = (document.getElementById("triageNote")?.value || "").trim();
+  const sug = STATE.currentSuggested || { block: [], allow: [] };
+  const cands = verdict === "TRUE_POSITIVE" ? (sug.block || []) : (verdict === "FALSE_POSITIVE" ? (sug.allow || []) : []);
+  const policy_actions = [];
+  document.querySelectorAll(".triage-pol-chk:checked").forEach(cb => {
+    const idx = Number(cb.dataset.idx);
+    if(cands[idx]) policy_actions.push({ mode: cands[idx].mode, rule_type: cands[idx].rule_type, value: cands[idx].value, reason: note || cands[idx].label });
+  });
+  try{
+    const d = await api(`/api/incidents/${encodeURIComponent(cid)}/triage`, {
+      method: "POST",
+      body: JSON.stringify({ verdict, resolved, note, policy_actions }),
+    });
+    const pCnt = (d.applied_policies || []).length;
+    toast(`Verdict disimpan (${verdictLabel(verdict)})` + (pCnt ? ` · ${pCnt} policy diterapkan` : ""));
+    if(IS_STANDALONE){ await openStandaloneCase(); return; }
+    await refreshAll();
+    if(STATE.currentCase && STATE.currentCase.case_id === cid){
+      await openIncidentDrawer(cid);
+      switchDrawerTab("actions");
+    }
+  }catch(err){
+    if(errEl) errEl.textContent = err.message;
+  }
+}
+
+async function mitigateCase(cid, action){
+  const labels = {
+    kill_pid: "Hentikan paksa (SIGSTOP → SIGKILL) proses PID pada kasus ini?",
+    pause_container: "Bekukan sementara (pause) container pada kasus ini?",
+    unpause_container: "Lanjutkan kembali (unpause) container pada kasus ini?",
+  };
+  if(!confirm(labels[action] || "Jalankan aksi mitigasi ini?")) return;
+  try{
+    const d = await api(`/api/incidents/${encodeURIComponent(cid)}/mitigate`, {
+      method: "POST",
+      body: JSON.stringify({ action }),
+    });
+    toast(d.message || (d.ok ? "Mitigasi berhasil" : "Mitigasi gagal"));
+    if(!IS_STANDALONE) await refreshAll();
+  }catch(err){
+    toast("Gagal: " + err.message);
+  }
+}
+
+function openAddPolicyDrawer(){
+  STATE.drawerMode = "policy_add";
+  document.getElementById("dBadges").innerHTML = `<span class="tag tag-SIM">Policy Engine</span>`;
+  document.getElementById("dTitle").textContent = "Tambah aturan Blocklist / Exclusion";
+  const sub = document.getElementById("dSub");
+  sub.textContent = "Aturan BLOCK selalu menang atas ALLOW dan dilindungi guardrail anti-lockout.";
+  sub.classList.remove("hidden");
+  document.getElementById("dNewTabBtn").classList.add("hidden");
+  document.getElementById("dTabs").innerHTML = `<button class="dtab active" type="button">Aturan baru</button>`;
+  document.getElementById("dBody").innerHTML = `
+    <form id="polAddForm" onsubmit="saveNewPolicy(event)">
+      <div class="sub-hdr"><span>Konfigurasi aturan</span></div>
+      <table class="kv"><tbody>
+        <tr>
+          <th style="vertical-align:middle"><label for="polModeSel">Mode</label></th>
+          <td>
+            <select id="polModeSel" class="sel" style="width:100%;max-width:340px" onchange="syncPolicyTypeOptions()">
+              <option value="BLOCK">BLOCK — Blocklist Aktif (True Positive)</option>
+              <option value="ALLOW">ALLOW — Exclusion / Allowlist (False Positive)</option>
+            </select>
+          </td>
+        </tr>
+        <tr>
+          <th style="vertical-align:middle"><label for="polTypeSel">Tipe Indikator</label></th>
+          <td><select id="polTypeSel" class="sel" style="width:100%;max-width:340px"></select></td>
+        </tr>
+        <tr>
+          <th style="vertical-align:middle"><label for="polValInp">Nilai Target</label></th>
+          <td>
+            <input id="polValInp" class="inp mono" style="width:100%;max-width:420px" required placeholder="Contoh: 84.200.89.62 atau SHA-256 64-hex atau port 8844">
+            <div style="font-size:11.5px;color:var(--muted);margin-top:4px">IP lokal/Tailscale &amp; container vital dilindungi dari Blocklist; shell mentah (bash/curl/php) ditolak untuk Exclusion.</div>
+          </td>
+        </tr>
+        <tr>
+          <th style="vertical-align:middle"><label for="polReasonInp">Alasan / Catatan</label></th>
+          <td><input id="polReasonInp" class="inp" style="width:100%;max-width:420px" placeholder="Jelaskan alasan blokir atau pengecualian..."></td>
+        </tr>
+      </tbody></table>
+      <div class="pager" style="padding:12px 16px">
+        <div id="polAddErr" class="err-msg" style="margin:0;min-height:0"></div>
+        <div style="display:flex;gap:8px;margin-left:auto">
+          <button class="btn" type="button" onclick="closeDrawer()">Batal</button>
+          <button class="btn btn-primary" type="submit">Simpan aturan</button>
+        </div>
+      </div>
+    </form>
+  `;
+  syncPolicyTypeOptions();
+  openDrawerShell();
+}
+
+function syncPolicyTypeOptions(){
+  const mode = document.getElementById("polModeSel")?.value || "BLOCK";
+  const sel = document.getElementById("polTypeSel");
+  if(!sel) return;
+  const opts = mode === "BLOCK"
+    ? [["sha256","SHA-256 File / Binary (Auto-Kill + Karantina)"],["ip","IP Publik Attacker (Blocklist + Threat Intel)"],["domain","Domain C2 / Malware"],["cmdline","Pola Command Berbahaya (Auto-Kill)"],["path","Path File/Binary Spesifik"],["container_image","Docker Image Berbahaya (Auto-Pause)"]]
+    : [["port","Port TCP Lokal (Baseline)"],["container","Nama Container Docker"],["sha256","SHA-256 File / Binary (Paling Aman)"],["ip","IP Tepercaya"],["path","Path File Spesifik"],["cmdline","Command Spesifik Lengkap"]];
+  sel.innerHTML = opts.map(([v,l]) => `<option value="${v}">${esc(l)}</option>`).join("");
+}
+
+async function saveNewPolicy(e){
+  e.preventDefault();
+  const errEl = document.getElementById("polAddErr");
+  if(errEl) errEl.textContent = "";
+  const mode = document.getElementById("polModeSel").value;
+  const rule_type = document.getElementById("polTypeSel").value;
+  const value = document.getElementById("polValInp").value.trim();
+  const reason = document.getElementById("polReasonInp").value.trim();
+  try{
+    await api("/api/policies", { method: "POST", body: JSON.stringify({ mode, rule_type, value, reason }) });
+    toast(`Aturan ${mode} (${rule_type}: ${value}) ditambahkan`);
+    closeDrawer();
+    await refreshAll();
+  }catch(err){
+    if(errEl) errEl.textContent = err.message;
+  }
+}
+
+async function deletePolicy(id, mode, val){
+  if(!confirm(`Cabut aturan ${mode} untuk "${val}"?`)) return;
+  await api(`/api/policies/${id}/delete`, { method: "POST", body: "{}" });
+  toast(`Aturan ${mode} dicabut`);
+  await refreshAll();
 }
 
 async function clearSimulations(){

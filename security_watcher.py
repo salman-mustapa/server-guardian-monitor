@@ -85,6 +85,163 @@ def _record_storyline_and_decorate(msg: str, dry_run: bool, **kwargs: Any) -> st
     except Exception:
         return msg
 
+
+def get_active_policies(store: soc_engine.SocStore | None = None) -> dict[str, dict[str, list[dict[str, Any]]]]:
+    st = store if store is not None else _get_soc_store()
+    if st is None:
+        return {"BLOCK": {}, "ALLOW": {}}
+    try:
+        return st.get_policy_index()
+    except Exception:
+        return {"BLOCK": {}, "ALLOW": {}}
+
+
+def _safe_exe_sha256(exe_path: str) -> str:
+    if not exe_path or not exe_path.startswith("/") or "(deleted)" in exe_path:
+        return ""
+    p = Path(exe_path)
+    if not p.is_file():
+        return ""
+    try:
+        if p.lstat().st_size > 32 * 1024 * 1024:
+            return ""
+        return sha256_path(p).lower()
+    except OSError:
+        return ""
+
+
+def match_process_policy(
+    proc: dict[str, Any],
+    by_pid: dict[str, dict[str, Any]],
+    policies: dict[str, dict[str, list[dict[str, Any]]]],
+    store: soc_engine.SocStore | None = None,
+) -> tuple[str, dict[str, Any] | None]:
+    """
+    Evaluate local analyst BLOCK / ALLOW policies for a running process.
+    BLOCK ALWAYS takes precedence over ALLOW.
+    Returns ("BLOCK", finding_dict) | ("ALLOW", None) | ("NONE", None).
+    """
+    blk = policies.get("BLOCK") or {}
+    alw = policies.get("ALLOW") or {}
+    if not blk and not alw:
+        return "NONE", None
+
+    args = str(proc.get("args") or "")
+    args_low = args.lower()
+    exe = str(proc.get("exe") or "").replace(" (deleted)", "").strip()
+    need_sha = bool(blk.get("sha256") or alw.get("sha256"))
+    exe_sha = _safe_exe_sha256(exe) if need_sha else ""
+
+    # 1. BLOCK rules first (True Positive enforcement -> instant Auto-Kill)
+    if exe_sha:
+        for rule in blk.get("sha256") or []:
+            if rule.get("value") == exe_sha:
+                if store:
+                    store.bump_policy_hit(int(rule["id"]))
+                return "BLOCK", {
+                    "category": "ANALYST BLOCKLIST MATCH",
+                    "severity": "CRITICAL",
+                    "reason": f"Binary cocok dengan SHA-256 Local Blocklist ({exe_sha[:16]}…) — {rule.get('reason') or 'True Positive'}",
+                    "auto_kill": True,
+                    "proc": proc,
+                    "parent": by_pid.get(proc.get("ppid", "")),
+                }
+    if exe:
+        for rule in blk.get("path") or []:
+            rv = str(rule.get("value") or "")
+            if rv and (exe == rv or exe.startswith(rv + "/")):
+                if store:
+                    store.bump_policy_hit(int(rule["id"]))
+                return "BLOCK", {
+                    "category": "ANALYST BLOCKLIST MATCH",
+                    "severity": "CRITICAL",
+                    "reason": f"Binary path cocok dengan Local Blocklist ({rv}) — {rule.get('reason') or 'True Positive'}",
+                    "auto_kill": True,
+                    "proc": proc,
+                    "parent": by_pid.get(proc.get("ppid", "")),
+                }
+    for rule in blk.get("cmdline") or []:
+        rv = str(rule.get("value") or "").lower()
+        if rv and rv in args_low:
+            if store:
+                store.bump_policy_hit(int(rule["id"]))
+            return "BLOCK", {
+                "category": "ANALYST BLOCKLIST MATCH",
+                "severity": "CRITICAL",
+                "reason": f"Command cocok dengan Local Blocklist ({rule.get('value', '')[:60]}) — {rule.get('reason') or 'True Positive'}",
+                "auto_kill": True,
+                "proc": proc,
+                "parent": by_pid.get(proc.get("ppid", "")),
+            }
+
+    # 2. ALLOW rules (False Positive exclusions)
+    if exe_sha:
+        for rule in alw.get("sha256") or []:
+            if rule.get("value") == exe_sha:
+                if store:
+                    store.bump_policy_hit(int(rule["id"]))
+                return "ALLOW", None
+    if exe:
+        for rule in alw.get("path") or []:
+            rv = str(rule.get("value") or "")
+            if rv and (exe == rv or exe.startswith(rv + "/")):
+                if store:
+                    store.bump_policy_hit(int(rule["id"]))
+                return "ALLOW", None
+    for rule in alw.get("cmdline") or []:
+        rv = str(rule.get("value") or "").lower()
+        if rv and rv in args_low:
+            if store:
+                store.bump_policy_hit(int(rule["id"]))
+            return "ALLOW", None
+
+    return "NONE", None
+
+
+def match_file_policy(
+    fpath: Path,
+    file_sha: str,
+    policies: dict[str, dict[str, list[dict[str, Any]]]],
+    store: soc_engine.SocStore | None = None,
+) -> tuple[str, str]:
+    """
+    Evaluate local analyst BLOCK / ALLOW policies for a file.
+    BLOCK ALWAYS takes precedence over ALLOW.
+    Returns ("BLOCK", reason) | ("ALLOW", reason) | ("NONE", "").
+    """
+    blk = policies.get("BLOCK") or {}
+    alw = policies.get("ALLOW") or {}
+    p_str = str(fpath)
+    sha_low = (file_sha or "").lower()
+
+    if sha_low and len(sha_low) == 64:
+        for rule in blk.get("sha256") or []:
+            if rule.get("value") == sha_low:
+                if store:
+                    store.bump_policy_hit(int(rule["id"]))
+                return "BLOCK", f"File cocok dengan SHA-256 Local Blocklist ({sha_low[:16]}…) — {rule.get('reason') or 'True Positive'}"
+    for rule in blk.get("path") or []:
+        rv = str(rule.get("value") or "")
+        if rv and (p_str == rv or p_str.startswith(rv + "/")):
+            if store:
+                store.bump_policy_hit(int(rule["id"]))
+            return "BLOCK", f"Path file cocok dengan Local Blocklist ({rv}) — {rule.get('reason') or 'True Positive'}"
+
+    if sha_low and len(sha_low) == 64:
+        for rule in alw.get("sha256") or []:
+            if rule.get("value") == sha_low:
+                if store:
+                    store.bump_policy_hit(int(rule["id"]))
+                return "ALLOW", str(rule.get("reason") or "SHA-256 exclusion")
+    for rule in alw.get("path") or []:
+        rv = str(rule.get("value") or "")
+        if rv and (p_str == rv or p_str.startswith(rv + "/")):
+            if store:
+                store.bump_policy_hit(int(rule["id"]))
+            return "ALLOW", str(rule.get("reason") or "Path exclusion")
+
+    return "NONE", ""
+
 # ==============================================================================
 # Detection Signatures & Rules
 # ==============================================================================
@@ -1062,9 +1219,18 @@ def check_processes(cfg: dict[str, Any], state: dict[str, Any], dry_run: bool) -
     alerted: dict[str, float] = {
         k: ts for k, ts in state.get("alerted_pids", {}).items() if now_ts - ts < 3600
     }
+    store = _get_soc_store()
+    policies = get_active_policies(store)
+    allowed_containers = {r["value"] for r in (policies.get("ALLOW") or {}).get("container", [])}
 
     for proc in procs:
-        finding = classify_process(proc, by_pid)
+        pol_decision, pol_finding = match_process_policy(proc, by_pid, policies, store=store)
+        if pol_decision == "BLOCK" and pol_finding is not None:
+            finding = pol_finding
+        elif pol_decision == "ALLOW":
+            continue
+        else:
+            finding = classify_process(proc, by_pid)
         if not finding:
             continue
         key = f"{proc['pid']}:{proc['comm']}:{finding['category']}"
@@ -1073,6 +1239,8 @@ def check_processes(cfg: dict[str, Any], state: dict[str, Any], dry_run: bool) -
 
         # Collect full forensic evidence & volatile RAM snapshot BEFORE killing the PID
         forensics = collect_pid_forensics(proc["pid"])
+        if pol_decision != "BLOCK" and forensics.get("container_name") in allowed_containers and finding.get("severity") != "CRITICAL":
+            continue
         cid = soc_engine.generate_case_id()
         bdir = soc_engine.INCIDENTS_DIR / cid
         vol_art: dict[str, Any] = {}
@@ -1313,6 +1481,9 @@ def check_files(cfg: dict[str, Any], state: dict[str, Any], dry_run: bool) -> li
     initialized = bool(state.get("initialized", False))
     now_ts = time.time()
     seen_now: set[str] = set()
+    store = _get_soc_store()
+    policies = get_active_policies(store)
+    has_sha_policies = bool((policies.get("BLOCK") or {}).get("sha256") or (policies.get("ALLOW") or {}).get("sha256"))
 
     for fpath in _iter_watch_files(cfg["watch_dirs"]):
         p_str = str(fpath)
@@ -1329,7 +1500,20 @@ def check_files(cfg: dict[str, Any], state: dict[str, Any], dry_run: bool) -> li
             continue
         known[p_str] = mtime_ns
 
-        threat = inspect_file_for_threat(fpath, max_bytes=cfg["max_file_scan_bytes"])
+        file_sha = ""
+        if has_sha_policies and st.st_size <= cfg["max_file_scan_bytes"]:
+            try:
+                file_sha = sha256_path(fpath)
+            except OSError:
+                file_sha = ""
+
+        pol_decision, pol_reason = match_file_policy(fpath, file_sha, policies, store=store)
+        if pol_decision == "BLOCK":
+            threat: tuple[str, str] | None = ("ANALYST BLOCKLIST MATCH", pol_reason)
+        elif pol_decision == "ALLOW":
+            continue
+        else:
+            threat = inspect_file_for_threat(fpath, max_bytes=cfg["max_file_scan_bytes"])
         if not threat:
             continue
 
@@ -1338,11 +1522,19 @@ def check_files(cfg: dict[str, Any], state: dict[str, Any], dry_run: bool) -> li
             continue
 
         size_str = fmt_size(st.st_size)
-        file_sha = "-"
-        try:
-            file_sha = sha256_path(fpath)
-        except OSError:
-            pass
+        if not file_sha:
+            file_sha = "-"
+            try:
+                file_sha = sha256_path(fpath)
+            except OSError:
+                pass
+            # Re-check SHA-256 exclusion/block if we just computed it now
+            if file_sha != "-":
+                p2, r2 = match_file_policy(fpath, file_sha, policies, store=store)
+                if p2 == "ALLOW":
+                    continue
+                if p2 == "BLOCK":
+                    threat_type, detail = "ANALYST BLOCKLIST MATCH", r2
 
         file_forensics = collect_file_forensics(fpath, web_containers=cfg.get("web_containers"))
 
@@ -1417,12 +1609,49 @@ def get_listening_tcp_ports() -> list[int]:
     return sorted(ports)
 
 
+def parse_docker_published_ports(docker_ps_output: str) -> dict[int, dict[str, str]]:
+    """Parse `docker ps --format '{{.Names}}\\t{{.Image}}\\t{{.Ports}}'` into host_port -> container metadata."""
+    port_map: dict[int, dict[str, str]] = {}
+    for line in docker_ps_output.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        cname, cimg, ports_str = parts[0].strip(), parts[1].strip(), parts[2].strip()
+        if not cname or not ports_str:
+            continue
+        for token in ports_str.split(","):
+            m = re.search(r":(\d+)(?:-(\d+))?->(\d+)(?:/(tcp|udp))?", token.strip())
+            if not m:
+                continue
+            proto = (m.group(4) or "tcp").lower()
+            if proto != "tcp":
+                continue
+            p_start = int(m.group(1))
+            p_end = int(m.group(2)) if m.group(2) else p_start
+            for p_i in range(p_start, min(p_end, p_start + 32) + 1):
+                port_map.setdefault(
+                    p_i,
+                    {
+                        "container_name": cname,
+                        "image": cimg,
+                        "target_port": m.group(3),
+                    },
+                )
+    return port_map
+
+
+def get_docker_published_ports_map() -> dict[int, dict[str, str]]:
+    out = monitor._run_cmd(["docker", "ps", "--format", "{{.Names}}\t{{.Image}}\t{{.Ports}}"], timeout=6)
+    return parse_docker_published_ports(out) if out else {}
+
+
 def get_listening_port_owners(ports: list[int]) -> dict[int, dict[str, str]]:
-    """Resolve bind address, PID, process, container, and cmdline for newly opened TCP ports."""
+    """Resolve bind address, PID, process, Docker container owner, and cmdline for newly opened TCP ports."""
     if not ports:
         return {}
     port_set = set(ports)
     out = monitor._run_cmd(["ss", "-tlnpH"], timeout=6)
+    docker_ports: dict[int, dict[str, str]] | None = None
     owners: dict[int, dict[str, str]] = {}
     for line in out.splitlines():
         parts = line.split(None, 5)
@@ -1442,23 +1671,47 @@ def get_listening_port_owners(ports: list[int]) -> dict[int, dict[str, str]]:
         comm = m_proc.group(1) if m_proc else "unknown"
         pid = m_proc.group(2) if m_proc else "-"
         f = collect_pid_forensics(pid) if pid.isdigit() else {}
+        c_name = f.get("container_name", "")
+        c_ip = f.get("container_ip", "")
+        cmdline = f.get("cmdline", "-")
+
+        # Non-root ss cannot see root-owned docker-proxy PIDs -> correlate cleanly with `docker ps`!
+        if not c_name and comm in ("unknown", "docker-proxy"):
+            if docker_ports is None:
+                docker_ports = get_docker_published_ports_map()
+            d_info = docker_ports.get(port_i)
+            if d_info:
+                c_name = d_info["container_name"]
+                cdet = get_container_details(c_name)
+                c_ip = cdet.get("ip", "-")
+                if comm == "unknown":
+                    comm = "docker-proxy"
+                if cmdline == "-":
+                    cmdline = f"docker-proxy -> {c_name} ({d_info['image']}) [:{port_i}->{d_info['target_port']}/tcp]"
+
         owners[port_i] = {
             "local": local,
             "comm": comm,
             "pid": pid,
             "user": f.get("user", "-"),
-            "cmdline": f.get("cmdline", "-"),
-            "container_name": f.get("container_name", ""),
-            "container_ip": f.get("container_ip", ""),
+            "cmdline": cmdline,
+            "container_name": c_name,
+            "container_ip": c_ip,
         }
     return owners
 
 
-def inspect_outbound_c2_sockets() -> list[dict[str, Any]]:
-    """Detect active outbound TCP connections from shells/interpreters or to known C2 ports, with full forensics."""
+def inspect_outbound_c2_sockets(
+    policies: dict[str, dict[str, list[dict[str, Any]]]] | None = None,
+    store: soc_engine.SocStore | None = None,
+) -> list[dict[str, Any]]:
+    """Detect active outbound TCP connections from shells/interpreters, to known C2 ports, or to Local Blocklist IPs."""
     out = monitor._run_cmd(["ss", "-tnpH", "state", "established"], timeout=6)
     findings: list[dict[str, Any]] = []
     forensics_cache: dict[str, dict[str, Any]] = {}
+    pol = policies or {"BLOCK": {}, "ALLOW": {}}
+    blocked_ips = {r["value"]: r for r in (pol.get("BLOCK") or {}).get("ip", [])}
+    allowed_ips = {r["value"] for r in (pol.get("ALLOW") or {}).get("ip", [])}
 
     for line in out.splitlines():
         parts = line.split(None, 4)
@@ -1482,10 +1735,13 @@ def inspect_outbound_c2_sockets() -> list[dict[str, Any]]:
         comm = m_proc.group(1) if m_proc else "unknown"
         pid = m_proc.group(2) if m_proc else "-"
 
+        blk_ip_rule = blocked_ips.get(r_ip_clean)
         is_c2_port = r_port in KNOWN_C2_PORTS
         is_strict_shell = comm in STRICT_SHELL_OUTBOUND_COMMS
         is_interpreter = comm in INTERPRETER_OUTBOUND_COMMS
-        if not (is_c2_port or is_strict_shell or is_interpreter):
+        if not (blk_ip_rule or is_c2_port or is_strict_shell or is_interpreter):
+            continue
+        if not blk_ip_rule and r_ip_clean in allowed_ips:
             continue
 
         if pid not in forensics_cache:
@@ -1495,7 +1751,12 @@ def inspect_outbound_c2_sockets() -> list[dict[str, Any]]:
 
         reason = ""
         auto_kill = True
-        if is_c2_port:
+        if blk_ip_rule:
+            if store:
+                store.bump_policy_hit(int(blk_ip_rule["id"]))
+            reason = f"Koneksi outbound ke IP Local Blocklist ({r_ip_clean}) — {blk_ip_rule.get('reason') or 'True Positive'}"
+            auto_kill = True
+        elif is_c2_port:
             reason = f"Koneksi outbound ke port C2/backdoor ({r_port})"
         elif is_strict_shell:
             reason = f"Proses shell ({comm}) membuka koneksi outbound ke IP luar"
@@ -1633,9 +1894,13 @@ def check_network_c2(cfg: dict[str, Any], state: dict[str, Any], dry_run: bool) 
     alerted_net: dict[str, float] = {
         k: ts for k, ts in state.get("alerted_net", {}).items() if now_ts - ts < 1800
     }
+    store = _get_soc_store()
+    policies = get_active_policies(store)
+    allowed_ports = {int(r["value"]) for r in (policies.get("ALLOW") or {}).get("port", []) if str(r.get("value", "")).isdigit()}
+    allowed_containers = {r["value"] for r in (policies.get("ALLOW") or {}).get("container", [])}
 
-    # 1. Check outbound C2 sockets -> forensics ALREADY collected before kill!
-    c2_hits = inspect_outbound_c2_sockets()
+    # 1. Check outbound C2 sockets & Local Blocklist IPs -> forensics ALREADY collected before kill!
+    c2_hits = inspect_outbound_c2_sockets(policies=policies, store=store)
     fresh_c2 = [h for h in c2_hits if f"c2:{h['remote']}:{h['pid']}" not in alerted_net]
     if fresh_c2:
         action_status = "Alert Only"
@@ -1697,29 +1962,36 @@ def check_network_c2(cfg: dict[str, Any], state: dict[str, Any], dry_run: bool) 
         if not dry_run:
             state["known_listen_ports"] = curr_ports
     else:
-        new_ports = [p for p in curr_ports if p not in known_ports and f"port:{p}" not in alerted_net]
+        new_ports = [
+            p for p in curr_ports if p not in known_ports and p not in allowed_ports and f"port:{p}" not in alerted_net
+        ]
         if new_ports:
             owners = get_listening_port_owners(new_ports)
-            o0 = owners.get(new_ports[0], {})
-            msg = format_network_c2_alert(cfg["hostname"], [], new_ports, port_owners=owners)
-            msg = _record_storyline_and_decorate(
-                msg,
-                dry_run=dry_run,
-                severity="HIGH",
-                category="C2 OUTBOUND / PORT ASING",
-                title=f"Port Listening Baru: {', '.join(str(p) for p in new_ports[:5])}",
-                mitigation_status="Alert Only",
-                container_name=o0.get("container_name", ""),
-                container_ip=o0.get("container_ip", ""),
-                pid=o0.get("pid", ""),
-                user_name=o0.get("user", ""),
-                cmdline=o0.get("cmdline", ""),
-                reason=f"Port TCP baru terbuka di luar baseline ({o0.get('local', '0.0.0.0')})",
-            )
-            dispatch_alert(cfg, state, msg, dry_run=dry_run)
-            alerts.append(msg)
-            for p in new_ports:
-                alerted_net[f"port:{p}"] = now_ts
+            # Filter out ports owned by explicitly allowlisted containers
+            unallowed_ports = [
+                p for p in new_ports if (owners.get(p, {}).get("container_name") or "") not in allowed_containers
+            ]
+            if unallowed_ports:
+                o0 = owners.get(unallowed_ports[0], {})
+                msg = format_network_c2_alert(cfg["hostname"], [], unallowed_ports, port_owners=owners)
+                msg = _record_storyline_and_decorate(
+                    msg,
+                    dry_run=dry_run,
+                    severity="HIGH",
+                    category="C2 OUTBOUND / PORT ASING",
+                    title=f"Port Listening Baru: {', '.join(str(p) for p in unallowed_ports[:5])}",
+                    mitigation_status="Alert Only",
+                    container_name=o0.get("container_name", ""),
+                    container_ip=o0.get("container_ip", ""),
+                    pid=o0.get("pid", ""),
+                    user_name=o0.get("user", ""),
+                    cmdline=o0.get("cmdline", ""),
+                    reason=f"Port TCP baru terbuka di luar baseline ({o0.get('local', '0.0.0.0')})",
+                )
+                dispatch_alert(cfg, state, msg, dry_run=dry_run)
+                alerts.append(msg)
+                for p in unallowed_ports:
+                    alerted_net[f"port:{p}"] = now_ts
         if not dry_run:
             state["known_listen_ports"] = sorted(known_ports | set(curr_ports))
 
@@ -1810,6 +2082,11 @@ def check_web_attacks(cfg: dict[str, Any], state: dict[str, Any], dry_run: bool)
     alerted_web: dict[str, float] = {
         k: ts for k, ts in state.get("alerted_web", {}).items() if now_ts - ts < 900
     }
+    store = _get_soc_store()
+    policies = get_active_policies(store)
+    blocked_ips = {r["value"]: r for r in (policies.get("BLOCK") or {}).get("ip", [])}
+    allowed_ips = {r["value"] for r in (policies.get("ALLOW") or {}).get("ip", [])}
+
     for cname in cfg["web_containers"]:
         out = monitor._run_cmd(["docker", "logs", "--since", "5m", cname], timeout=6)
         if not out:
@@ -1819,8 +2096,11 @@ def check_web_attacks(cfg: dict[str, Any], state: dict[str, Any], dry_run: bool)
             continue
         c_ip = get_container_details(cname).get("ip", "")
         for ip, info in findings.items():
-            # Alert on >= 2 attack hits or any RCE/SQLi hit immediately
-            has_critical = any(
+            blk_rule = blocked_ips.get(ip)
+            if not blk_rule and ip in allowed_ips:
+                continue
+            # Alert on >= 2 attack hits, any RCE/SQLi hit, or any Local Blocklist IP immediately
+            has_critical = bool(blk_rule) or any(
                 k in info["categories"] for k in ("SQL Injection", "RCE / React2Shell / Node2Shell / Stager")
             )
             if not has_critical and info["hits"] < 3:
@@ -1828,6 +2108,8 @@ def check_web_attacks(cfg: dict[str, Any], state: dict[str, Any], dry_run: bool)
             key = f"{cname}:{ip}"
             if key in alerted_web:
                 continue
+            if blk_rule and store:
+                store.bump_policy_hit(int(blk_rule["id"]))
             msg = format_web_attack_alert(
                 cfg["hostname"],
                 cname,
@@ -1838,6 +2120,9 @@ def check_web_attacks(cfg: dict[str, Any], state: dict[str, Any], dry_run: bool)
                 service_ip=c_ip,
                 user_agent=info.get("ua", ""),
             )
+            reason_txt = ", ".join(f"{k} ({v}x)" for k, v in info["categories"].items())
+            if blk_rule:
+                reason_txt = f"[LOCAL BLOCKLIST] {reason_txt}"
             msg = _record_storyline_and_decorate(
                 msg,
                 dry_run=dry_run,
@@ -1849,7 +2134,7 @@ def check_web_attacks(cfg: dict[str, Any], state: dict[str, Any], dry_run: bool)
                 container_name=cname,
                 container_ip=c_ip,
                 cmdline=" | ".join(info["samples"][:2]),
-                reason=", ".join(f"{k} ({v}x)" for k, v in info["categories"].items()),
+                reason=reason_txt,
             )
             dispatch_alert(cfg, state, msg, dry_run=dry_run)
             alerts.append(msg)
@@ -1875,19 +2160,23 @@ def get_running_containers_map() -> dict[str, str]:
     return result
 
 
-def inspect_container_risk(name: str, image: str) -> list[str]:
+def inspect_container_risk(
+    name: str,
+    image: str,
+    policies: dict[str, dict[str, list[dict[str, Any]]]] | None = None,
+    store: soc_engine.SocStore | None = None,
+) -> list[str]:
     """Return high-risk indicators for a newly appeared Docker container."""
     risks: list[str] = []
-    for pat in ANTI_TAMPER_PATTERNS:
-        if pat.search(args):
-            return {
-                "category": "ANTI-TAMPER / SELF-DEFENSE",
-                "severity": "CRITICAL",
-                "reason": "Percobaan melumpuhkan/menghapus sistem proteksi Guardian SOC atau cron keamanan!",
-                "auto_kill": True,
-                "proc": proc,
-                "parent": by_pid.get(proc["ppid"]),
-            }
+    pol = policies or {"BLOCK": {}, "ALLOW": {}}
+    img_low = image.lower()
+    for rule in (pol.get("BLOCK") or {}).get("container_image", []):
+        rv = str(rule.get("value") or "").lower()
+        if rv and (img_low == rv or img_low.startswith(rv + ":") or rv in img_low):
+            if store:
+                store.bump_policy_hit(int(rule["id"]))
+            risks.append(f"image masuk Local Blocklist ({rule.get('value')})")
+            break
 
     for pat in MINER_PATTERNS:
         if pat.search(image) or pat.search(name):
@@ -2042,7 +2331,17 @@ def check_docker_rogue(cfg: dict[str, Any], state: dict[str, Any], dry_run: bool
         return []
 
     alerts: list[str] = []
-    added = [(name, img) for name, img in sorted(curr.items()) if name not in prev]
+    store = _get_soc_store()
+    policies = get_active_policies(store)
+    allowed_containers = {r["value"] for r in (policies.get("ALLOW") or {}).get("container", [])}
+    raw_added = [(name, img) for name, img in sorted(curr.items()) if name not in prev]
+    added: list[tuple[str, str]] = []
+    for name, img in raw_added:
+        risks_pre = inspect_container_risk(name, img, policies=policies, store=store)
+        if name in allowed_containers and not risks_pre:
+            meta[name] = {"image": img, "first_seen": now_ts}
+            continue
+        added.append((name, img))
     removed = [(name, prev[name]) for name in sorted(prev) if name not in curr]
 
     # 1. Alert on NEW containers with full Docker IP, --rm mode, command & mounts
@@ -2063,7 +2362,7 @@ def check_docker_rogue(cfg: dict[str, Any], state: dict[str, Any], dry_run: bool
                 "first_seen": now_ts,
             }
             alerted_c[name] = dict(meta[name])
-            risks = inspect_container_risk(name, img)
+            risks = inspect_container_risk(name, img, policies=policies, store=store)
             if risks:
                 risk_notes.append(f"{name}: {', '.join(risks)}")
                 if cfg["auto_mitigate"] and not dry_run:
@@ -2684,20 +2983,30 @@ def main() -> int:
         )
         return 0
 
+    # Run each detection module in an isolated try/except so one unexpected error
+    # can NEVER prevent security-state.json from saving (eliminates alert loops permanently!)
+    import traceback
+
+    def _safe_run(mod_name: str, fn: Any) -> None:
+        try:
+            fn(cfg, state, dry_run=args.dry_run)
+        except Exception:
+            print(f"[security_watcher] Module {mod_name} failed:\n{traceback.format_exc()}", file=sys.stderr, flush=True)
+
     # Retry any previously failed Telegram alerts first so zero alerts are ever lost
-    flush_pending_alerts(cfg, state, dry_run=args.dry_run)
+    _safe_run("flush_pending_alerts", flush_pending_alerts)
 
     if args.mode in ("all", "fast"):
-        check_self_defense_watchdog(cfg, state, dry_run=args.dry_run)
-        check_processes(cfg, state, dry_run=args.dry_run)
-        check_network_c2(cfg, state, dry_run=args.dry_run)
-        check_web_attacks(cfg, state, dry_run=args.dry_run)
-        check_docker_rogue(cfg, state, dry_run=args.dry_run)
-        check_privesc(cfg, state, dry_run=args.dry_run)
-        check_persistence(cfg, state, dry_run=args.dry_run)
+        _safe_run("check_self_defense_watchdog", check_self_defense_watchdog)
+        _safe_run("check_processes", check_processes)
+        _safe_run("check_network_c2", check_network_c2)
+        _safe_run("check_web_attacks", check_web_attacks)
+        _safe_run("check_docker_rogue", check_docker_rogue)
+        _safe_run("check_privesc", check_privesc)
+        _safe_run("check_persistence", check_persistence)
 
     if args.mode in ("all", "files"):
-        check_files(cfg, state, dry_run=args.dry_run)
+        _safe_run("check_files", check_files)
 
     if not args.dry_run:
         state["initialized"] = True

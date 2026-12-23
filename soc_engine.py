@@ -75,7 +75,191 @@ MITRE_CATALOG: dict[str, tuple[str, str]] = {
     "CONTAINER ESCAPE / SECRET HARVEST": ("T1611", "Escape to Host / Credential Dumping"),
     "KERNEL AUDITD HIT-AND-RUN": ("T1059", "Rapid Short-Lived Execution (auditd)"),
     "ANTI-TAMPER / SELF-DEFENSE": ("T1562.001", "Impair Defenses: Disable or Modify Tools"),
+    "ANALYST BLOCKLIST MATCH": ("T1059", "Confirmed Local Blocklist IOC Match"),
 }
+
+VALID_VERDICTS = {"UNDEFINED", "TRUE_POSITIVE", "FALSE_POSITIVE", "SUSPICIOUS"}
+VALID_POLICY_MODES = {"BLOCK", "ALLOW"}
+ALLOWED_POLICY_TYPES_BY_MODE: dict[str, set[str]] = {
+    "BLOCK": {"sha256", "ip", "domain", "cmdline", "path", "container_image"},
+    "ALLOW": {"sha256", "ip", "port", "container", "path", "cmdline"},
+}
+
+OVERBROAD_PATHS = {
+    "/",
+    "/tmp",
+    "/var",
+    "/var/tmp",
+    "/var/www",
+    "/dev",
+    "/dev/shm",
+    "/etc",
+    "/usr",
+    "/usr/bin",
+    "/bin",
+    "/sbin",
+    "/home",
+    "/root",
+    "/opt",
+    "/DATA",
+    "/DATA/AppData",
+}
+
+GENERIC_SHELL_TOKENS = {
+    "sh",
+    "bash",
+    "dash",
+    "zsh",
+    "nc",
+    "ncat",
+    "netcat",
+    "socat",
+    "curl",
+    "wget",
+    "python",
+    "python3",
+    "php",
+    "php-fpm",
+    "perl",
+    "node",
+    "powershell",
+    "pwsh",
+    "cmd",
+    "cmd.exe",
+    "chmod",
+    "chown",
+    "rm",
+    "sudo",
+    "su",
+    "base64",
+    "eval",
+}
+
+PROTECTED_BLOCK_CMD_KEYWORDS = (
+    "security_watcher",
+    "soc_web",
+    "soc_daemon",
+    "guardian-soc",
+    "systemd",
+    "sshd",
+    "tailscaled",
+    "dockerd",
+    "containerd",
+    "cloudflared",
+    "nginx",
+    "postgres",
+    "mariadbd",
+)
+
+PROTECTED_BLOCK_IMAGE_BASES = {
+    "postgres",
+    "mariadb",
+    "redis",
+    "nginx",
+    "portainer/portainer-ce",
+    "amir20/dozzle",
+}
+
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_DOMAIN_POLICY_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
+_CONTAINER_POLICY_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,64}$")
+
+
+def validate_policy_rule(mode: str, rule_type: str, value: str) -> tuple[str, str, str]:
+    """
+    Validate and normalize a Blocklist (BLOCK) or Exclusion (ALLOW) rule with strict
+    anti-self-lockout and anti-overbroad-allowlist safety guardrails.
+    Returns (norm_mode, norm_type, norm_value) or raises ValueError.
+    """
+    m = (mode or "").strip().upper()
+    t = (rule_type or "").strip().lower()
+    raw = (value or "").strip()
+
+    if m not in VALID_POLICY_MODES:
+        raise ValueError("Mode policy harus BLOCK atau ALLOW.")
+    if t not in ALLOWED_POLICY_TYPES_BY_MODE[m]:
+        allowed = ", ".join(sorted(ALLOWED_POLICY_TYPES_BY_MODE[m]))
+        raise ValueError(f"Tipe '{t}' tidak didukung untuk mode {m} (didukung: {allowed}).")
+    if not raw or len(raw) > 260:
+        raise ValueError("Nilai target policy wajib diisi (maks 260 karakter).")
+
+    if t == "sha256":
+        norm = raw.lower()
+        if not _SHA256_RE.match(norm):
+            raise ValueError("SHA-256 harus tepat 64 karakter heksadesimal.")
+        return m, t, norm
+
+    if t == "ip":
+        clean_ip = raw.strip("[]")
+        try:
+            ip_obj = ipaddress.ip_address(clean_ip)
+        except ValueError as exc:
+            raise ValueError(f"Format IP tidak valid: {raw}") from exc
+        norm = str(ip_obj)
+        if m == "BLOCK" and not is_public_ip(norm):
+            raise ValueError(
+                "Demi keamanan anti-lockout, IP lokal/LAN/Docker/Tailscale tidak boleh dimasukkan ke Blocklist."
+            )
+        return m, t, norm
+
+    if t == "domain":
+        cand = raw.lower()
+        if "://" in cand:
+            cand = (urllib.parse.urlparse(cand).hostname or cand).lower()
+        cand = cand.rstrip(".")
+        if not _DOMAIN_POLICY_RE.match(cand) or cand in ("localhost",) or cand.endswith((".local", ".lan", ".internal")):
+            raise ValueError(f"Format domain publik tidak valid: {raw}")
+        return m, t, cand
+
+    if t == "port":
+        if not raw.isdigit():
+            raise ValueError("Port harus berupa angka 1–65535.")
+        port_i = int(raw)
+        if port_i < 1 or port_i > 65535:
+            raise ValueError("Port harus berada di rentang 1–65535.")
+        return m, t, str(port_i)
+
+    if t == "container":
+        if not _CONTAINER_POLICY_RE.match(raw):
+            raise ValueError("Nama container hanya boleh berisi huruf, angka, titik, underscore, atau tanda hubung.")
+        if m == "BLOCK" and raw in DEFAULT_PROTECTED_CONTAINERS:
+            raise ValueError(f"Container vital '{raw}' dilindungi dan tidak boleh masuk Blocklist.")
+        return m, t, raw
+
+    if t == "container_image":
+        if len(raw) < 3 or any(ch.isspace() for ch in raw):
+            raise ValueError("Format nama image container tidak valid.")
+        base = raw.lower().split(":", 1)[0].split("@", 1)[0]
+        if m == "BLOCK" and base in PROTECTED_BLOCK_IMAGE_BASES:
+            raise ValueError(f"Image infrastruktur inti '{raw}' tidak boleh masuk Blocklist.")
+        return m, t, raw
+
+    if t == "path":
+        norm = raw.rstrip("/") or "/"
+        if not norm.startswith("/") or len(norm) < 4:
+            raise ValueError("Path harus berupa path absolut yang spesifik (contoh: /tmp/app_tool).")
+        if norm in OVERBROAD_PATHS:
+            raise ValueError(f"Path terlalu luas ('{norm}') — wajib spesifik ke file atau subfolder tertentu.")
+        return m, t, norm
+
+    if t == "cmdline":
+        norm = " ".join(raw.split())
+        low = norm.lower()
+        if len(norm) < 8:
+            raise ValueError("Pola command minimal 8 karakter agar tidak terlalu luas.")
+        if m == "ALLOW":
+            first_tok = low.split()[0].rsplit("/", 1)[-1]
+            if low in GENERIC_SHELL_TOKENS or (first_tok in GENERIC_SHELL_TOKENS and len(norm) < 16):
+                raise ValueError(
+                    "Dilarang meng-allowlist nama shell/interpreter mentah (seperti bash/curl/php). "
+                    "Gunakan SHA-256 atau command lengkap yang spesifik."
+                )
+        else:
+            if any(kw in low for kw in PROTECTED_BLOCK_CMD_KEYWORDS):
+                raise ValueError("Pola command mengandung proses inti server/Guardian SOC — ditolak demi anti-lockout.")
+        return m, t, norm
+
+    raise ValueError(f"Tipe policy tidak dikenal: {t}")
 
 SECRET_REDACT_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (
@@ -246,14 +430,43 @@ class SocStore:
                     target TEXT NOT NULL,
                     detail TEXT NOT NULL DEFAULT ''
                 );
+
+                CREATE TABLE IF NOT EXISTS policy_rules (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    mode TEXT NOT NULL,
+                    rule_type TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    case_id TEXT NOT NULL DEFAULT '',
+                    reason TEXT NOT NULL DEFAULT '',
+                    created_by TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    created_ts REAL NOT NULL,
+                    hit_count INTEGER NOT NULL DEFAULT 0,
+                    last_hit_at TEXT NOT NULL DEFAULT '',
+                    UNIQUE(mode, rule_type, value)
+                );
+                CREATE INDEX IF NOT EXISTS idx_policy_mode_type ON policy_rules(mode, rule_type);
                 """
             )
+            # Safe idempotent migration for verdict columns on existing DBs
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(incidents)").fetchall()}
+            for col_name, col_def in (
+                ("verdict", "TEXT NOT NULL DEFAULT 'UNDEFINED'"),
+                ("verdict_note", "TEXT NOT NULL DEFAULT ''"),
+                ("verdict_by", "TEXT NOT NULL DEFAULT ''"),
+                ("verdict_at", "TEXT NOT NULL DEFAULT ''"),
+            ):
+                if col_name not in cols:
+                    conn.execute(f"ALTER TABLE incidents ADD COLUMN {col_name} {col_def}")
         try:
             os.chmod(self.db_path, 0o600)
         except OSError:
             pass
 
     def save_incident(self, rec: dict[str, Any]) -> str:
+        verdict = str(rec.get("verdict") or "UNDEFINED").upper()
+        if verdict not in VALID_VERDICTS:
+            verdict = "UNDEFINED"
         with self._connect() as conn:
             conn.execute(
                 """
@@ -261,8 +474,9 @@ class SocStore:
                     case_id, created_at, created_ts, severity, category, mitre_id, mitre_name,
                     title, source_ip, dest_ip, source_geo_json, threat_intel_json,
                     container_name, container_ip, pid, user_name, cmdline,
-                    mitigation_status, is_simulated, resolved, bundle_path, storyline_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    mitigation_status, is_simulated, resolved, bundle_path, storyline_json,
+                    verdict, verdict_note, verdict_by, verdict_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     rec["case_id"],
@@ -287,6 +501,10 @@ class SocStore:
                     1 if rec.get("resolved") else 0,
                     rec.get("bundle_path", ""),
                     json.dumps(rec.get("storyline", {}), ensure_ascii=False),
+                    verdict,
+                    str(rec.get("verdict_note", "")),
+                    str(rec.get("verdict_by", "")),
+                    str(rec.get("verdict_at", "")),
                 ),
             )
         return rec["case_id"]
@@ -298,6 +516,7 @@ class SocStore:
         category: str = "",
         query: str = "",
         include_simulated: bool = True,
+        verdict: str = "",
     ) -> list[dict[str, Any]]:
         where: list[str] = []
         params: list[Any] = []
@@ -307,6 +526,9 @@ class SocStore:
         if category:
             where.append("category LIKE ?")
             params.append(f"%{category}%")
+        if verdict:
+            where.append("UPPER(verdict) = ?")
+            params.append(verdict.upper())
         if not include_simulated:
             where.append("is_simulated = 0")
         if query:
@@ -337,6 +559,220 @@ class SocStore:
                 (1 if resolved else 0, case_id),
             )
             return cur.rowcount > 0
+
+    def set_verdict(
+        self,
+        case_id: str,
+        verdict: str,
+        resolved: bool | None = None,
+        note: str = "",
+        actor: str = "",
+    ) -> bool:
+        v = (verdict or "UNDEFINED").strip().upper()
+        if v not in VALID_VERDICTS:
+            raise ValueError(f"Verdict tidak valid: {verdict}")
+        ts = now_iso()
+        with self._connect() as conn:
+            if resolved is None:
+                cur = conn.execute(
+                    "UPDATE incidents SET verdict = ?, verdict_note = ?, verdict_by = ?, verdict_at = ? WHERE case_id = ?",
+                    (v, note.strip()[:500], actor, ts, case_id),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE incidents SET verdict = ?, verdict_note = ?, verdict_by = ?, verdict_at = ?, resolved = ? WHERE case_id = ?",
+                    (v, note.strip()[:500], actor, ts, 1 if resolved else 0, case_id),
+                )
+            return cur.rowcount > 0
+
+    def add_policy_rule(
+        self,
+        mode: str,
+        rule_type: str,
+        value: str,
+        case_id: str = "",
+        reason: str = "",
+        created_by: str = "",
+    ) -> dict[str, Any]:
+        norm_mode, norm_type, norm_val = validate_policy_rule(mode, rule_type, value)
+        opp_mode = "ALLOW" if norm_mode == "BLOCK" else "BLOCK"
+        now_s = now_iso()
+        now_ts = time.time()
+        clean_reason = reason.strip()[:300]
+        with self._connect() as conn:
+            # Never allow conflicting ALLOW + BLOCK for the exact same (rule_type, value)
+            conn.execute(
+                "DELETE FROM policy_rules WHERE mode = ? AND rule_type = ? AND value = ?",
+                (opp_mode, norm_type, norm_val),
+            )
+            if opp_mode == "BLOCK" and norm_type in ("ip", "domain", "sha256"):
+                conn.execute(
+                    "DELETE FROM threat_intel_iocs WHERE indicator = ? AND source = 'local_blocklist'",
+                    (norm_val,),
+                )
+            conn.execute(
+                """
+                INSERT INTO policy_rules (mode, rule_type, value, case_id, reason, created_by, created_at, created_ts)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(mode, rule_type, value) DO UPDATE SET
+                    case_id = CASE WHEN excluded.case_id != '' THEN excluded.case_id ELSE policy_rules.case_id END,
+                    reason = CASE WHEN excluded.reason != '' THEN excluded.reason ELSE policy_rules.reason END,
+                    created_by = excluded.created_by,
+                    created_at = excluded.created_at,
+                    created_ts = excluded.created_ts
+                """,
+                (norm_mode, norm_type, norm_val, case_id.strip()[:64], clean_reason, created_by[:64], now_s, now_ts),
+            )
+            if norm_mode == "BLOCK" and norm_type in ("ip", "domain", "sha256"):
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO threat_intel_iocs
+                    (indicator, ioc_type, source, malware, confidence, updated_at)
+                    VALUES (?, ?, 'local_blocklist', ?, 'confirmed', ?)
+                    """,
+                    (norm_val, norm_type, clean_reason or "Analyst Blocklist (True Positive)", now_ts),
+                )
+            row = conn.execute(
+                "SELECT * FROM policy_rules WHERE mode = ? AND rule_type = ? AND value = ?",
+                (norm_mode, norm_type, norm_val),
+            ).fetchone()
+        return dict(row) if row else {}
+
+    def delete_policy_rule(self, rule_id: int) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM policy_rules WHERE id = ?", (rule_id,)).fetchone()
+            if not row:
+                return None
+            rec = dict(row)
+            conn.execute("DELETE FROM policy_rules WHERE id = ?", (rule_id,))
+            if rec["mode"] == "BLOCK" and rec["rule_type"] in ("ip", "domain", "sha256"):
+                conn.execute(
+                    "DELETE FROM threat_intel_iocs WHERE indicator = ? AND source = 'local_blocklist'",
+                    (rec["value"],),
+                )
+        return rec
+
+    def list_policy_rules(self, mode: str = "", rule_type: str = "") -> list[dict[str, Any]]:
+        where: list[str] = []
+        params: list[Any] = []
+        if mode:
+            where.append("mode = ?")
+            params.append(mode.upper())
+        if rule_type:
+            where.append("rule_type = ?")
+            params.append(rule_type.lower())
+        sql = "SELECT * FROM policy_rules"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY created_ts DESC"
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_policy_index(self) -> dict[str, dict[str, list[dict[str, Any]]]]:
+        idx: dict[str, dict[str, list[dict[str, Any]]]] = {"BLOCK": {}, "ALLOW": {}}
+        for rule in self.list_policy_rules():
+            m = rule.get("mode", "")
+            t = rule.get("rule_type", "")
+            if m in idx:
+                idx[m].setdefault(t, []).append(rule)
+        return idx
+
+    def bump_policy_hit(self, rule_id: int) -> None:
+        try:
+            with self._connect() as conn:
+                conn.execute(
+                    "UPDATE policy_rules SET hit_count = hit_count + 1, last_hit_at = ? WHERE id = ?",
+                    (now_iso(), rule_id),
+                )
+        except Exception:
+            pass
+
+    def suggest_case_indicators(self, inc: dict[str, Any]) -> dict[str, list[dict[str, str]]]:
+        """
+        Extract pre-validated candidate indicators from an incident for:
+        - `block`: recommended Blocklist IOCs if analyst marks True Positive
+        - `allow`: recommended specific Exclusions if analyst marks False Positive
+        """
+        block_cands: list[dict[str, str]] = []
+        allow_cands: list[dict[str, str]] = []
+        seen_b: set[tuple[str, str]] = set()
+        seen_a: set[tuple[str, str]] = set()
+
+        def _try_add(target_mode: str, rtype: str, val: str, label: str) -> None:
+            if not val:
+                return
+            try:
+                nm, nt, nv = validate_policy_rule(target_mode, rtype, val)
+            except ValueError:
+                return
+            bucket = seen_b if nm == "BLOCK" else seen_a
+            out = block_cands if nm == "BLOCK" else allow_cands
+            if (nt, nv) not in bucket:
+                bucket.add((nt, nv))
+                out.append({"mode": nm, "rule_type": nt, "value": nv, "label": label})
+
+        sl = inc.get("storyline") or {}
+        vol = sl.get("volatile_ram") or {}
+        pa = sl.get("payload_analysis") or {}
+        reason = str(inc.get("reason") or sl.get("reason") or "")
+        title = str(inc.get("title") or "")
+        cmdline = str(inc.get("cmdline") or "")
+        cname = str(inc.get("container_name") or "")
+
+        # 1. SHA-256 hashes (volatile exe or full 64-hex hash in reason)
+        exe_sha = str(vol.get("exe_sha256") or "").strip()
+        if _SHA256_RE.match(exe_sha.lower()):
+            _try_add("BLOCK", "sha256", exe_sha, "Hash SHA-256 binary proses (Auto-Kill + Karantina)")
+            _try_add("ALLOW", "sha256", exe_sha, "Hash SHA-256 binary (paling aman untuk exclusion)")
+        for m_sha in re.findall(r"\b[0-9a-fA-F]{64}\b", reason):
+            _try_add("BLOCK", "sha256", m_sha, "Hash SHA-256 file terdeteksi (Auto-Karantina)")
+            _try_add("ALLOW", "sha256", m_sha, "Hash SHA-256 file (paling aman untuk exclusion)")
+
+        # 2. Listening Ports (for False Positive port allowlist)
+        m_ports = re.search(r"Port Listening Baru:\s*([0-9,\s]+)", title)
+        if m_ports:
+            for p_s in re.findall(r"\b\d{1,5}\b", m_ports.group(1)):
+                _try_add("ALLOW", "port", p_s, f"Izinkan port TCP {p_s} di baseline")
+
+        # 3. Container & Container Image
+        if cname:
+            _try_add("ALLOW", "container", cname, f"Izinkan container '{cname}' di baseline")
+        m_cimg = re.search(r"Container Baru:\s*[a-zA-Z0-9_.-]+\s*\(([^)]+)\)", title)
+        if m_cimg:
+            _try_add("BLOCK", "container_image", m_cimg.group(1).strip(), f"Blokir image Docker '{m_cimg.group(1).strip()}' (Auto-Pause)")
+
+        # 4. IPs & Domains
+        for ip_field, ip_lbl in ((inc.get("dest_ip", ""), "IP Tujuan / C2"), (inc.get("source_ip", ""), "IP Sumber")):
+            ip_s = str(ip_field or "").strip()
+            if ip_s:
+                _try_add("BLOCK", "ip", ip_s, f"Blokir {ip_lbl} ({ip_s}) di Local Blocklist")
+                _try_add("ALLOW", "ip", ip_s, f"Izinkan {ip_lbl} ({ip_s}) sebagai IP tepercaya")
+        for ip_item in (pa.get("ips") or [])[:4]:
+            raw_ip = str(ip_item.get("ip") or "")
+            if raw_ip:
+                _try_add("BLOCK", "ip", raw_ip, f"Blokir IP payload ({raw_ip})")
+        for dom_item in (pa.get("domains") or [])[:4]:
+            raw_dom = str(dom_item.get("domain") or "")
+            if raw_dom:
+                _try_add("BLOCK", "domain", raw_dom, f"Blokir domain C2 ({raw_dom})")
+
+        # 5. Binary / File Path
+        exe_path = str(vol.get("exe") or "").replace(" (deleted)", "").strip()
+        if exe_path.startswith("/"):
+            _try_add("BLOCK", "path", exe_path, f"Blokir path binary ({exe_path})")
+            _try_add("ALLOW", "path", exe_path, f"Izinkan path binary ({exe_path})")
+        if cmdline.startswith("/") and " " not in cmdline:
+            _try_add("BLOCK", "path", cmdline, f"Blokir path file ({cmdline})")
+            _try_add("ALLOW", "path", cmdline, f"Izinkan path file ({cmdline})")
+
+        # 6. Command line signature
+        if cmdline and cmdline != "-":
+            short_cmd = cmdline[:160]
+            _try_add("BLOCK", "cmdline", short_cmd, "Blokir pola perintah ini (Auto-Kill otomatis)")
+            _try_add("ALLOW", "cmdline", short_cmd, "Izinkan perintah spesifik ini")
+
+        return {"block": block_cands[:8], "allow": allow_cands[:8]}
 
     def delete_simulated_incidents(self) -> int:
         with self._connect() as conn:
@@ -375,6 +811,14 @@ class SocStore:
             by_cat_rows = conn.execute(
                 "SELECT category, COUNT(*) as c FROM incidents WHERE is_simulated = 0 GROUP BY category ORDER BY c DESC LIMIT 8"
             ).fetchall()
+            verdict_rows = conn.execute(
+                "SELECT verdict, COUNT(*) as c FROM incidents WHERE is_simulated = 0 GROUP BY verdict"
+            ).fetchall()
+            pol_rows = conn.execute(
+                "SELECT mode, COUNT(*) as c FROM policy_rules GROUP BY mode"
+            ).fetchall()
+        v_counts = {r["verdict"]: r["c"] for r in verdict_rows}
+        p_counts = {r["mode"]: r["c"] for r in pol_rows}
         return {
             "total_real": total,
             "total_simulated": sim_total,
@@ -387,6 +831,9 @@ class SocStore:
             "threat_intel_by_source": ioc_by_source,
             "threat_intel_updated": datetime.fromtimestamp(ioc_last).strftime("%Y-%m-%d %H:%M") if ioc_last else "Belum sync",
             "by_category": [{"category": r["category"], "count": r["c"]} for r in by_cat_rows],
+            "verdict_counts": v_counts,
+            "policy_block_count": p_counts.get("BLOCK", 0),
+            "policy_allow_count": p_counts.get("ALLOW", 0),
         }
 
     def log_audit(self, actor: str, action: str, target: str, detail: str = "") -> None:
@@ -556,6 +1003,10 @@ class SocStore:
                 d[outkey] = {}
         d["is_simulated"] = bool(d.get("is_simulated"))
         d["resolved"] = bool(d.get("resolved"))
+        d["verdict"] = d.get("verdict") or "UNDEFINED"
+        d["verdict_note"] = d.get("verdict_note") or ""
+        d["verdict_by"] = d.get("verdict_by") or ""
+        d["verdict_at"] = d.get("verdict_at") or ""
         return d
 
 

@@ -105,7 +105,9 @@ flowchart LR
 | **Container Lifecycle Watch** | Rogue containers (`xmrig`, privileged, sensitive mounts) AND container stop/removal tracking | Auto-pauses high-risk containers; sends both **Started** and **Resolved/Removed** notifications |
 | **Anti-Tamper Self-Defense** | Malware killing `guardian-soc`, wiping crontab, or altering defense scripts | Auto-kills tamper commands, resurrects service/crontab, Self-FIM + optional `chattr +i` lock |
 | **Local Public Threat Intel (31k+ IOCs)** | Known botnet C2s, active scanners, malware & phishing domains | Offline `< 2 ms` SQLite lookup + cached GeoIP/ISP + daily auto-sync |
-| **Guardian SOC Web Console (`:8099`)** | Need for fast human investigation without CLI digging | Light-mode UI (`Plus Jakarta Sans`), draggable Storyline Graph, live search, pagination (`5/10/25/50`), sidebar container logs, safe password-ZIP sample export (`pw: infected`) |
+| **Guardian SOC Web Console (`:8099`)** | Need for fast human investigation without CLI digging | Light-mode UI (`Plus Jakarta Sans`), draggable Storyline Graph, live search, pagination (`5/10/25/50`), Verdict Triage (`True Positive` → **Blocklist**, `False Positive` → **Exclusions**), live Mitigate actions, sidebar container logs, safe password-ZIP sample export (`pw: infected`) |
+| **Verdict & Policy Engine (`BLOCK` / `ALLOW`)** | Separate real threats from legitimate services without weakening security | Server-enforced Verdict triage: **True Positive** adds SHA-256 / IP / Domain / Command / Image to active **Local Blocklist** (auto-kill/quarantine/pause + Threat Intel sync); **False Positive** adds narrow **Exclusions** (port/container/SHA-256/path) with anti-lockout & anti-overbroad guardrails |
+| **Docker Port Attribution & Watchdog Isolation** | Newly opened container ports previously appeared as `unknown (PID -)` | Automatically maps `docker-proxy` listeners via `docker ps` to exact container name, Docker IP & image; per-module error isolation prevents alert loops |
 | **Host Monitoring & Encrypted Backup** | CPU/RAM/Swap/Disk spikes, SSH brute-force, container crashes, data loss | Independent OR-logic Telegram alerts (3x retry + offline queue) & nightly AES-256 Telegram backup |
 
 ---
@@ -160,7 +162,7 @@ server-guardian-monitor/
 ├── setup-auditd-soc.sh       # Optional ultra-lightweight kernel auditd setup (30 MB log cap)
 ├── harden-self-defense.sh    # Optional reversible chattr +i immutable lock for core defense scripts
 ├── setup-fail2ban.sh         # Optional Fail2Ban SSH/Nginx hardening helper
-└── test_*.py                 # 34 automated unit & integration tests
+└── test_*.py                 # 41 automated unit & integration tests
 ```
 
 ---

@@ -562,6 +562,11 @@ class TestSecurityWatcher(unittest.TestCase):
         self.assertIn("openDrawerShell", defined)
         self.assertIn("openAccountDrawer", defined)
         self.assertIn("saveAccountCredentials", defined)
+        self.assertIn("submitCaseTriage", defined)
+        self.assertIn("openAddPolicyDrawer", defined)
+        self.assertIn("renderPolicies", defined)
+        self.assertIn("deletePolicy", defined)
+        self.assertIn("mitigateCase", defined)
         self.assertNotIn("openDrawer(", js)
         self.assertNotIn('value="salman"', html_txt)
         self.assertIn("openDrawerShell();", js[js.find("function openAccountDrawer"):])
@@ -574,6 +579,202 @@ class TestSecurityWatcher(unittest.TestCase):
                 self.assertEqual(res.returncode, 0, res.stderr)
             finally:
                 Path(tf_path).unlink(missing_ok=True)
+
+    def test_inspect_container_risk_no_crash_and_blocklist_image(self) -> None:
+        # Regression test: previously crashed with NameError: name 'args' is not defined
+        risks_clean = sw.inspect_container_risk("demo-web", "demo-web:latest")
+        self.assertIsInstance(risks_clean, list)
+        pol = {"BLOCK": {"container_image": [{"id": 1, "value": "evil/miner:latest"}]}, "ALLOW": {}}
+        risks_blk = sw.inspect_container_risk("bad-app", "evil/miner:latest", policies=pol)
+        self.assertTrue(any("Local Blocklist" in r for r in risks_blk))
+
+    def test_parse_docker_published_ports(self) -> None:
+        sample = (
+            "demo-web\tdemo-web:latest\t0.0.0.0:8844->8080/tcp, [::]:8844->8080/tcp\n"
+            "nginx\tnginx:alpine\t0.0.0.0:80->80/tcp, 0.0.0.0:443->443/tcp\n"
+            "dns\tcoredns\t0.0.0.0:5353->53/udp\n"
+        )
+        pmap = sw.parse_docker_published_ports(sample)
+        self.assertIn(8844, pmap)
+        self.assertEqual(pmap[8844]["container_name"], "demo-web")
+        self.assertEqual(pmap[8844]["image"], "demo-web:latest")
+        self.assertIn(80, pmap)
+        self.assertNotIn(5353, pmap)
+
+    def test_policy_validation_guardrails_and_matching(self) -> None:
+        import soc_engine
+
+        # Anti-self-lockout guardrails for BLOCK
+        for bad_ip in ("127.0.0.1", "192.168.1.10", "10.0.0.5", "100.64.0.10"):
+            with self.assertRaises(ValueError):
+                soc_engine.validate_policy_rule("BLOCK", "ip", bad_ip)
+        with self.assertRaises(ValueError):
+            soc_engine.validate_policy_rule("BLOCK", "container_image", "postgres:17")
+        with self.assertRaises(ValueError):
+            soc_engine.validate_policy_rule("BLOCK", "cmdline", "python3 security_watcher.py")
+        with self.assertRaises(ValueError):
+            soc_engine.validate_policy_rule("BLOCK", "path", "/tmp")
+
+        # Anti-overbroad-allowlist guardrails for ALLOW
+        for bad_shell in ("bash", "sh", "curl", "php -r test"):
+            with self.assertRaises(ValueError):
+                soc_engine.validate_policy_rule("ALLOW", "cmdline", bad_shell)
+        with self.assertRaises(ValueError):
+            soc_engine.validate_policy_rule("ALLOW", "path", "/var/www")
+
+        # Valid rules + SQLite Threat Intel sync + process/file enforcement
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            store = soc_engine.SocStore(db_path=td_path / "soc.db")
+            good_sha = "a" * 64
+            blk_ip = store.add_policy_rule("BLOCK", "ip", "84.200.89.62", case_id="CASE-1", reason="C2 server", created_by="analyst")
+            self.assertEqual(blk_ip["mode"], "BLOCK")
+            self.assertTrue(store.lookup_ioc("84.200.89.62")["matched"])
+
+            blk_sha = store.add_policy_rule("BLOCK", "sha256", good_sha, reason="Packed ELF malware", created_by="analyst")
+            store.add_policy_rule("BLOCK", "cmdline", "/tmp/evil_stager --run", reason="Confirmed dropper", created_by="analyst")
+            store.add_policy_rule("ALLOW", "port", "8844", reason="demo-web app", created_by="analyst")
+
+            pol = store.get_policy_index()
+            dec_f, reason_f = sw.match_file_policy(Path("/tmp/drop.bin"), good_sha, pol, store=store)
+            self.assertEqual(dec_f, "BLOCK")
+            self.assertIn("Local Blocklist", reason_f)
+
+            proc = {"pid": "4242", "ppid": "1", "user": "www-data", "comm": "sh", "args": "sh -c /tmp/evil_stager --run", "exe": ""}
+            dec_p, finding_p = sw.match_process_policy(proc, {}, pol, store=store)
+            self.assertEqual(dec_p, "BLOCK")
+            self.assertIsNotNone(finding_p)
+            self.assertTrue(finding_p["auto_kill"])
+
+            # Deleting BLOCK IP also removes local_blocklist from Threat Intel
+            store.delete_policy_rule(int(blk_ip["id"]))
+            self.assertFalse(store.lookup_ioc("84.200.89.62")["matched"])
+            self.assertIsNotNone(store.delete_policy_rule(int(blk_sha["id"])))
+
+    def test_soc_web_verdict_triage_and_policies_api(self) -> None:
+        import http.client
+        import json
+        import threading
+        import soc_engine
+        import soc_web
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            env_file = td_path / ".env"
+            state_file = td_path / "security-state.json"
+            user, _ = soc_web.ensure_auth_in_env(env_file, reset_password="StrongPassword123!", set_username="analyst")
+            kv = dict(
+                line.split("=", 1)
+                for line in env_file.read_text(encoding="utf-8").splitlines()
+                if "=" in line and not line.startswith("#")
+            )
+            store = soc_engine.SocStore(db_path=td_path / "soc.db")
+            rec = soc_engine.record_incident(
+                store,
+                severity="HIGH",
+                category="C2 OUTBOUND / PORT ASING",
+                title="Port Listening Baru: 8844",
+                mitigation_status="Alert Only",
+                source_ip="84.200.89.62",
+                dest_ip="84.200.89.62",
+                container_name="demo-web",
+                cmdline="docker-proxy -> demo-web (demo-web:latest)",
+                reason="Port TCP baru terbuka",
+                allow_geo_network=False,
+            )
+            cid = rec["case_id"]
+            cfg = {"quarantine_dir": td_path / "q", "hostname": "test-host", "sec_state_path": state_file}
+            srv = soc_web.GuardianSocServer(
+                ("127.0.0.1", 0),
+                store,
+                cfg,
+                None,
+                user,
+                kv["SOC_WEB_PASS_HASH"].strip('"'),
+                kv["SOC_SESSION_SECRET"].strip('"'),
+                env_path=env_file,
+            )
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("POST", "/api/login", body=json.dumps({"username": "analyst", "password": "StrongPassword123!"}), headers={"Content-Type": "application/json"})
+                r = c.getresponse()
+                d_login = json.loads(r.read().decode())
+                sid = r.getheader("Set-Cookie", "").split(";")[0]
+                csrf = d_login["csrf"]
+                hdrs = {"Content-Type": "application/json", "Cookie": sid, "X-CSRF-Token": csrf}
+
+                # 1. GET incident includes suggested_indicators for both block & allow
+                c.request("GET", f"/api/incidents/{cid}", headers={"Cookie": sid})
+                r = c.getresponse()
+                inc_resp = json.loads(r.read().decode())
+                self.assertEqual(r.status, 200)
+                self.assertTrue(any(x["rule_type"] == "port" and x["value"] == "8844" for x in inc_resp["suggested_indicators"]["allow"]))
+                self.assertTrue(any(x["rule_type"] == "ip" and x["value"] == "84.200.89.62" for x in inc_resp["suggested_indicators"]["block"]))
+
+                # 2. Cannot add ALLOW exclusion under TRUE_POSITIVE verdict (must return 400!)
+                c.request(
+                    "POST",
+                    f"/api/incidents/{cid}/triage",
+                    body=json.dumps({
+                        "verdict": "TRUE_POSITIVE",
+                        "resolved": True,
+                        "policy_actions": [{"mode": "ALLOW", "rule_type": "port", "value": "8844"}],
+                    }),
+                    headers=hdrs,
+                )
+                r = c.getresponse()
+                r.read()
+                self.assertEqual(r.status, 400)
+
+                # 3. Valid FALSE_POSITIVE triage with ALLOW port 8844 succeeds & syncs state baseline
+                c.request(
+                    "POST",
+                    f"/api/incidents/{cid}/triage",
+                    body=json.dumps({
+                        "verdict": "FALSE_POSITIVE",
+                        "resolved": True,
+                        "note": "Official demo-web container",
+                        "policy_actions": [{"mode": "ALLOW", "rule_type": "port", "value": "8844"}],
+                    }),
+                    headers=hdrs,
+                )
+                r = c.getresponse()
+                t_resp = json.loads(r.read().decode())
+                self.assertEqual(r.status, 200)
+                self.assertEqual(t_resp["incident"]["verdict"], "FALSE_POSITIVE")
+                self.assertTrue(t_resp["incident"]["resolved"])
+                self.assertIn(8844, sw.load_sec_state(state_file)["known_listen_ports"])
+
+                # 4. Manual BLOCK rule via /api/policies + list + delete
+                c.request(
+                    "POST",
+                    "/api/policies",
+                    body=json.dumps({"mode": "BLOCK", "rule_type": "ip", "value": "84.200.89.62", "reason": "Confirmed C2"}),
+                    headers=hdrs,
+                )
+                r = c.getresponse()
+                p_add = json.loads(r.read().decode())
+                self.assertEqual(r.status, 200)
+                pol_id = p_add["policy"]["id"]
+                self.assertTrue(store.lookup_ioc("84.200.89.62")["matched"])
+
+                c.request("GET", "/api/policies", headers={"Cookie": sid})
+                r = c.getresponse()
+                p_list = json.loads(r.read().decode())
+                self.assertEqual(len(p_list["policies"]), 2)
+
+                c.request("POST", f"/api/policies/{pol_id}/delete", body="{}", headers=hdrs)
+                r = c.getresponse()
+                r.read()
+                self.assertEqual(r.status, 200)
+                self.assertFalse(store.lookup_ioc("84.200.89.62")["matched"])
+                c.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":

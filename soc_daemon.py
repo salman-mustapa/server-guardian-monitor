@@ -496,16 +496,26 @@ class GuardianRealtimeDaemon:
         if self._on_cooldown(f"drop:{fpath}", seconds=120.0):
             return
 
-        threat = sw.inspect_file_for_threat(fpath, max_bytes=self.cfg.get("max_file_scan_bytes", 5 * 1024 * 1024))
-        if not threat:
-            return
-        threat_type, detail = threat
-        ff = sw.collect_file_forensics(fpath, web_containers=self.cfg.get("web_containers"))
+        policies = sw.get_active_policies(self.store)
         try:
             size_str = sw.fmt_size(fpath.lstat().st_size)
             fsha = sw.sha256_path(fpath)
         except OSError:
-            size_str, fsha = "-", "-"
+            size_str, fsha = "-", ""
+
+        pol_decision, pol_reason = sw.match_file_policy(fpath, fsha, policies, store=self.store)
+        if pol_decision == "BLOCK":
+            threat: tuple[str, str] | None = ("ANALYST BLOCKLIST MATCH", pol_reason)
+        elif pol_decision == "ALLOW":
+            return
+        else:
+            threat = sw.inspect_file_for_threat(fpath, max_bytes=self.cfg.get("max_file_scan_bytes", 5 * 1024 * 1024))
+        if not threat:
+            return
+        threat_type, detail = threat
+        ff = sw.collect_file_forensics(fpath, web_containers=self.cfg.get("web_containers"))
+        if not fsha:
+            fsha = "-"
 
         action_status = "Alert Only"
         q_path: str | None = None
@@ -692,12 +702,19 @@ class GuardianRealtimeDaemon:
                         fh.seek(offset)
                         lines = fh.readlines()
                         offset = fh.tell()
+                    policies = sw.get_active_policies(self.store)
                     for line in lines:
                         cmd = parse_auditd_execve_line(line)
                         if not cmd:
                             continue
                         fake_proc = {"pid": "0", "ppid": "0", "user": "auditd", "comm": cmd.split()[0][:24], "args": cmd, "exe": ""}
-                        finding = sw.classify_process(fake_proc, {})
+                        pol_dec, pol_find = sw.match_process_policy(fake_proc, {}, policies, store=self.store)
+                        if pol_dec == "BLOCK" and pol_find is not None:
+                            finding = pol_find
+                        elif pol_dec == "ALLOW":
+                            continue
+                        else:
+                            finding = sw.classify_process(fake_proc, {})
                         if finding and not self._on_cooldown(f"auditd:{cmd[:80]}", seconds=120.0):
                             rec = soc_engine.record_incident(
                                 self.store,
